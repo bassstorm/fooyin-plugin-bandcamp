@@ -141,6 +141,8 @@ void BandcampClient::startHop(RequestId id, const QUrl& url)
     }
 
     QNetworkRequest request{url};
+    request.setHeader(QNetworkRequest::UserAgentHeader,
+                      QStringLiteral("Mozilla/5.0 (X11; Linux x86_64; rv:153.0) Gecko/20100101 Firefox/153.0"));
     request.setMaximumRedirectsAllowed(0);
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     request.setTransferTimeout(ClientTransferTimeoutMs);
