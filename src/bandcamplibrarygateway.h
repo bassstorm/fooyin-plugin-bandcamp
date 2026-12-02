@@ -49,7 +49,6 @@ struct FooyinTrackCommitSuccess
 enum class FooyinTrackCommitErrorCode : quint8
 {
     Cancelled,
-    InvalidIdentity,
     MissingResident,
     InvalidTimeout,
     LibraryUnavailable,

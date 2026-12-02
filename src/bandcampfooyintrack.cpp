@@ -1,5 +1,7 @@
 #include "bandcampfooyintrack.h"
 
+#include "bandcampdiagnostics.h"
+#include "bandcamplogging.h"
 #include "bandcamptrackuri.h"
 
 #include <QRegularExpression>
@@ -200,9 +202,7 @@ std::optional<qint64> bandcampStreamExpiryMs(const QString& streamUrl)
 BandcampPersistedTransportResult readBandcampPersistedTransport(const Fooyin::Track& track, qint64 id)
 {
     const auto properties = track.extraProperties();
-    if(!id || properties.value(StreamProviderProperty) != u"bandcamp"_s
-       || (track.hasExtraProperty(BandcampTrackIdProperty)
-           && properties.value(BandcampTrackIdProperty) != QString::number(id))) {
+    if(!id || properties.value(StreamProviderProperty) != u"bandcamp"_s) {
         return BandcampTransportFailure{
             QStringLiteral("The selected track has inconsistent Bandcamp identity or provider state.")};
     }
@@ -237,28 +237,45 @@ bool bandcampRefreshNeeded(BandcampStreamExpiry expiry, qint64 nowMs, qint64 win
         || expiry.milliseconds - nowMs < windowMs;
 }
 
-std::optional<QString> bandcampReleaseUrl(const Fooyin::Track& track)
+bool isBandcampTrack(const Fooyin::Track& track)
 {
-    if(!parseBandcampTrackUri(track.filepath())) {
-        return std::nullopt;
-    }
-    const auto source = canonicalReleaseSource(track.extraProperties().value(BandcampSourceUrlProperty));
-    if(!source) {
-        return std::nullopt;
-    }
-    return source->url;
+    return parseBandcampTrackUri(track.filepath()).has_value();
 }
 
-QStringList bandcampReleaseUrls(const Fooyin::TrackList& tracks)
+bool containsBandcampTrack(const Fooyin::TrackList& tracks)
 {
-    QStringList urls;
+    for(const Fooyin::Track& track : tracks) {
+        if(isBandcampTrack(track)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QList<QUrl> bandcampReleaseUrls(const Fooyin::TrackList& tracks)
+{
+    QList<QUrl> urls;
     QSet<QString> seen;
     for(const Fooyin::Track& track : tracks) {
-        const auto url = bandcampReleaseUrl(track);
-        if(url && !seen.contains(*url)) {
-            seen.insert(*url);
-            urls.append(*url);
+        const auto id = parseBandcampTrackUri(track.filepath());
+        if(!id) {
+            continue;
         }
+        const QString source = track.extraProperties().value(BandcampSourceUrlProperty);
+        if(source.isEmpty()) {
+            continue;
+        }
+        if(seen.contains(source)) {
+            continue;
+        }
+        seen.insert(source);
+        const QUrl url{source};
+        if(url.scheme() != u"http"_s && url.scheme() != u"https"_s) {
+            qCWarning(BANDCAMP_UI).noquote() << formatTraceEvent(
+                CorrelationContext{.trackId = *id}, QStringLiteral("open_release_skipped_non_web_url"), {});
+            continue;
+        }
+        urls.append(url);
     }
     return urls;
 }

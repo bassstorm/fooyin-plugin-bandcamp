@@ -1453,8 +1453,7 @@ void PlaybackTests::invalidAndUnusablePlaybackTransportsFail()
     for(const auto& [property, value] :
         QList<QPair<QString, QString>>{{StreamProviderProperty, u"other"_s},
                                        {BandcampSourceUrlProperty, u"https://artist.bandcamp.com/music"_s},
-                                       {BandcampStreamUrlProperty, u"http://t4.bcbits.com/stream/abc?ts=123"_s},
-                                       {BandcampTrackIdProperty, u"999"_s}}) {
+                                       {BandcampStreamUrlProperty, u"http://t4.bcbits.com/stream/abc?ts=123"_s}}) {
         auto invalid = valid;
         invalid.setExtraProperty(property, value);
         BandcampPlaybackPreparation preparation{&service, invalid, {}, {}};

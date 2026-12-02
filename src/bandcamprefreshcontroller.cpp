@@ -6,25 +6,9 @@
 #include <QDateTime>
 #include <QUrl>
 
-#include <algorithm>
 #include <utility>
 
-using namespace Qt::StringLiterals;
-
 namespace Fooyin::Bandcamp {
-namespace {
-bool isBandcamp(const Fooyin::Track& track)
-{
-    return track.filepath().startsWith(u"bandcamp:"_s, Qt::CaseInsensitive)
-        || track.extraProperties().value(StreamProviderProperty) == u"bandcamp"_s;
-}
-} // namespace
-
-bool hasSelectedBandcampTracks(const Fooyin::TrackList& selection)
-{
-    return std::any_of(selection.cbegin(), selection.cend(), isBandcamp);
-}
-
 BandcampRefreshController::BandcampRefreshController(BandcampResolutionService* service, Fooyin::TrackList selected,
                                                      OperationOptions options, FooyinLibraryApi libraryApi,
                                                      QObject* parent, BandcampLibraryGateway* sharedGateway)
@@ -78,22 +62,15 @@ void BandcampRefreshController::start(qint64 nowMs)
     const QPointer<BandcampRefreshController> guard{this};
     QList<BandcampPageUrl> pages;
     QList<QPair<qint64, BandcampRefreshOutcome>> immediate;
-    QSet<QString> identities;
     auto selection = std::move(m_selected);
     QList<QPair<qint64, Fooyin::Track>> accepted;
     for(const Fooyin::Track& track : selection) {
-        if(!isBandcamp(track) || identities.contains(track.filepath())) {
+        const auto id = parseBandcampTrackUri(track.filepath());
+        if(!id || m_unsettled.contains(*id)) {
             continue;
         }
-        identities.insert(track.filepath());
-        const auto id = parseBandcampTrackUri(track.filepath()).value_or(0);
-        if(id) {
-            m_unsettled.insert(id);
-        }
-        else {
-            ++m_anonymousUnsettled;
-        }
-        accepted.append({id, track});
+        m_unsettled.insert(*id);
+        accepted.append({*id, track});
     }
     for(const auto& [id, track] : accepted) {
         const auto input = readBandcampPersistedTransport(track, id);
@@ -248,16 +225,8 @@ void BandcampRefreshController::pump()
 
 void BandcampRefreshController::settle(qint64 id, BandcampRefreshOutcome outcome, bool alreadyLogged)
 {
-    if(id) {
-        if(!m_unsettled.remove(id)) {
-            return;
-        }
-    }
-    else {
-        if(!m_anonymousUnsettled) {
-            return;
-        }
-        --m_anonymousUnsettled;
+    if(!m_unsettled.remove(id)) {
+        return;
     }
     if(const auto* success = std::get_if<BandcampRefreshSuccess>(&outcome)) {
         *success == BandcampRefreshSuccess::Updated ? ++m_summary.updated : ++m_summary.unchanged;
@@ -382,19 +351,13 @@ void BandcampRefreshController::stopWithFailure(BandcampRefreshFailure error)
             }
         }
     }
-    while(m_anonymousUnsettled) {
-        settle(0, error, true);
-        if(!guard) {
-            return;
-        }
-    }
     finishIfReady();
 }
 
 void BandcampRefreshController::finishIfReady()
 {
     if(m_finished || !m_started || !m_sourceFinished || m_writingTrackId || !m_unsettled.isEmpty()
-       || m_anonymousUnsettled || !m_pendingWrites.isEmpty()) {
+       || !m_pendingWrites.isEmpty()) {
         return;
     }
     m_finished         = true;

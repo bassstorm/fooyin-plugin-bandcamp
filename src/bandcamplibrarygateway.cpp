@@ -27,8 +27,6 @@ QString trackProperty(const Fooyin::Track& track, const QString& name)
 QString errorCodeName(FooyinTrackCommitErrorCode code)
 {
     switch(code) {
-        case FooyinTrackCommitErrorCode::InvalidIdentity:
-            return QStringLiteral("invalid_identity");
         case FooyinTrackCommitErrorCode::MissingResident:
             return QStringLiteral("missing_resident");
         case FooyinTrackCommitErrorCode::Cancelled:
@@ -429,11 +427,6 @@ void BandcampLibraryGateway::start(const CommitRequest& request)
         requestedIds.insert(incoming.resolved.track.id);
     }
     if(request.propertiesUpdate) {
-        if(request.propertiesUpdate->trackId <= 0) {
-            failActive(failure(FooyinTrackCommitErrorCode::InvalidIdentity, request.propertiesUpdate->trackId,
-                               QStringLiteral("A stream-property update requires a positive Bandcamp track ID.")));
-            return;
-        }
         requestedIds.insert(request.propertiesUpdate->trackId);
     }
 
@@ -472,13 +465,6 @@ void BandcampLibraryGateway::start(const CommitRequest& request)
 
             if(snapshot != &librarySnapshot && residentsByTrackId.contains(*id)) {
                 continue;
-            }
-            if(resident.hasExtraProperty(BandcampTrackIdProperty)) {
-                if(trackProperty(resident, BandcampTrackIdProperty) != QString::number(*id)) {
-                    failActive(failure(FooyinTrackCommitErrorCode::InvalidIdentity, *id,
-                                       QStringLiteral("A resident track ID mirror conflicts with its URI.")));
-                    return;
-                }
             }
             if(snapshot == &librarySnapshot || !residentsByTrackId.contains(*id)) {
                 residentsByTrackId.insert(*id, resident);

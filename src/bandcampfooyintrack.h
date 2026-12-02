@@ -8,7 +8,9 @@
 #include <core/trackmetadatastore.h>
 
 #include <QHash>
+#include <QList>
 #include <QStringList>
+#include <QUrl>
 
 #include <memory>
 #include <optional>
@@ -19,7 +21,6 @@ inline constexpr auto StreamProviderProperty    = "_STREAM_PROVIDER";
 inline constexpr auto BandcampSourceUrlProperty = "_BANDCAMP_SOURCE_URL";
 inline constexpr auto BandcampStreamUrlProperty = "_BANDCAMP_STREAM_URL";
 inline constexpr auto BandcampExpiresAtProperty = "_BANDCAMP_EXPIRES_AT";
-inline constexpr auto BandcampTrackIdProperty   = "_BANDCAMP_TRACK_ID";
 
 enum class BandcampExpiryState : quint8
 {
@@ -90,6 +91,7 @@ void setBandcampTransport(Fooyin::Track& track, const BandcampTrack& source);
 [[nodiscard]] std::optional<qint64> bandcampStreamExpiryMs(const QString& streamUrl);
 [[nodiscard]] BandcampPersistedTransportResult readBandcampPersistedTransport(const Fooyin::Track& track, qint64 id);
 [[nodiscard]] bool bandcampRefreshNeeded(BandcampStreamExpiry expiry, qint64 nowMs, qint64 windowMs);
-[[nodiscard]] std::optional<QString> bandcampReleaseUrl(const Fooyin::Track& track);
-[[nodiscard]] QStringList bandcampReleaseUrls(const Fooyin::TrackList& tracks);
+[[nodiscard]] bool isBandcampTrack(const Fooyin::Track& track);
+[[nodiscard]] bool containsBandcampTrack(const Fooyin::TrackList& tracks);
+[[nodiscard]] QList<QUrl> bandcampReleaseUrls(const Fooyin::TrackList& tracks);
 } // namespace Fooyin::Bandcamp

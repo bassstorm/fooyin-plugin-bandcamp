@@ -36,6 +36,7 @@
 #include <QMessageBox>
 #include <QUrl>
 
+#include <functional>
 #include <utility>
 
 using namespace Qt::StringLiterals;
@@ -51,14 +52,14 @@ protected:
     }
 };
 
-void openReleasePages(const QStringList& urls)
+void openReleasePages(const QList<QUrl>& urls)
 {
     int failed{0};
-    for(const QString& url : urls) {
-        if(!QDesktopServices::openUrl(QUrl{url})) {
+    for(const QUrl& url : urls) {
+        if(!QDesktopServices::openUrl(url)) {
             ++failed;
-            qCWarning(BANDCAMP_UI).noquote() << formatTraceEvent(CorrelationContext{.resourceUrl = QUrl{url}},
-                                                                 QStringLiteral("open_release_failed"), {});
+            qCWarning(BANDCAMP_UI).noquote()
+                << formatTraceEvent(CorrelationContext{.resourceUrl = url}, QStringLiteral("open_release_failed"), {});
         }
     }
     qCInfo(BANDCAMP_UI).noquote() << formatTraceEvent(
@@ -66,6 +67,7 @@ void openReleasePages(const QStringList& urls)
         {DiagnosticField::number(QStringLiteral("requested"), urls.size()),
          DiagnosticField::number(QStringLiteral("failed"), failed)});
 }
+
 } // namespace
 
 void BandcampPlugin::initialise(const CorePluginContext& context)
@@ -147,6 +149,13 @@ bool BandcampPlugin::operationRunning() const
     return false;
 }
 
+void BandcampPlugin::showOperationRunningMessage()
+{
+    QMessageBox::information(Utils::getMainWindow(), tr("Bandcamp"),
+                             tr("A Bandcamp import or stream refresh is already running. Wait for it to finish "
+                                "or cancel it first."));
+}
+
 QString BandcampPlugin::inputName() const
 {
     return tr("Bandcamp");
@@ -176,26 +185,34 @@ void BandcampPlugin::initialise(const GuiPluginContext& context)
     QObject::connect(addUrlAction, &QAction::triggered, this, &BandcampPlugin::showAddUrlDialog);
     if(context.trackSelection) {
         TrackSelectionController* trackSelection = context.trackSelection;
+        const auto registerBandcampAction
+            = [trackSelection, this](const char* actionId, const QString& title,
+                                     std::function<void(const Fooyin::TrackList&)> clickHandler) {
+                  return trackSelection->registerTrackContextAction(
+                      this, TrackContextMenuArea::Track, "Bandcamp.Menu", actionId, title,
+                      [this, title, clickHandler](QMenu* menu, const Fooyin::TrackSelection& selection) {
+                          auto* action = menu->addAction(title);
+                          if(!containsBandcampTrack(selection.tracks)) {
+                              action->setEnabled(false);
+                              return;
+                          }
+                          connect(action, &QAction::triggered, this,
+                                  [tracks = selection.tracks, clickHandler]() { clickHandler(tracks); });
+                      });
+              };
         const bool registered
             = trackSelection->registerTrackContextSubmenu(
                   this, TrackContextMenuArea::Track, Constants::Menus::Context::TrackSelection, "Bandcamp.Menu",
                   tr("Bandcamp"), Constants::Menus::Context::TrackFinalSeparator)
-           && trackSelection->registerTrackContextAction(
-               this, TrackContextMenuArea::Track, "Bandcamp.Menu", "Bandcamp.RefreshStreams", tr("Refresh"),
-               [this](QMenu* menu, const Fooyin::TrackSelection& selection) {
-                   auto* action = menu->addAction(tr("Refresh"));
-                   action->setEnabled(hasSelectedBandcampTracks(selection.tracks));
-                   connect(action, &QAction::triggered, this,
-                           [this, tracks = selection.tracks]() { refreshSelectedTracks(tracks); });
-               })
-           && trackSelection->registerTrackContextAction(
-               this, TrackContextMenuArea::Track, "Bandcamp.Menu", "Bandcamp.OpenInBrowser", tr("Open in browser"),
-               [](QMenu* menu, const Fooyin::TrackSelection& selection) {
-                   const QStringList urls = bandcampReleaseUrls(selection.tracks);
-                   auto* action           = menu->addAction(tr("Open in browser"));
-                   action->setEnabled(!urls.isEmpty());
-                   QObject::connect(action, &QAction::triggered, menu, [urls]() { openReleasePages(urls); });
-               });
+           && registerBandcampAction("Bandcamp.RefreshStreams", tr("Refresh"),
+                                     [this](const Fooyin::TrackList& tracks) { refreshSelectedTracks(tracks); })
+           && registerBandcampAction("Bandcamp.OpenInBrowser", tr("Open in browser"),
+                                     [](const Fooyin::TrackList& tracks) {
+                                         const QList<QUrl> urls = bandcampReleaseUrls(tracks);
+                                         if(!urls.isEmpty()) {
+                                             openReleasePages(urls);
+                                         }
+                                     });
         if(!registered) {
             qCWarning(BANDCAMP_UI) << "Failed to register the Bandcamp track context menu";
         }
@@ -208,13 +225,11 @@ void BandcampPlugin::initialise(const GuiPluginContext& context)
 
 void BandcampPlugin::refreshSelectedTracks(const Fooyin::TrackList& tracks)
 {
-    if(!m_service || !hasSelectedBandcampTracks(tracks)) {
+    if(!m_service) {
         return;
     }
     if(operationRunning()) {
-        QMessageBox::information(Utils::getMainWindow(), tr("Bandcamp"),
-                                 tr("A Bandcamp import or stream refresh is already running. Wait for it to finish "
-                                    "or cancel it first."));
+        showOperationRunningMessage();
         return;
     }
     FySettings fySettings;
@@ -244,9 +259,7 @@ void BandcampPlugin::refreshSelectedTracks(const Fooyin::TrackList& tracks)
 void BandcampPlugin::showAddUrlDialog()
 {
     if(operationRunning()) {
-        QMessageBox::information(Utils::getMainWindow(), tr("Bandcamp"),
-                                 tr("A Bandcamp import or stream refresh is already running. Wait for it to finish "
-                                    "or cancel it first."));
+        showOperationRunningMessage();
         return;
     }
     auto* dialog = new BandcampUrlDialog(Utils::getMainWindow());

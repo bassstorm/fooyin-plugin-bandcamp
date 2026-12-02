@@ -8,8 +8,6 @@
 #include <QSet>
 
 namespace Fooyin::Bandcamp {
-[[nodiscard]] bool hasSelectedBandcampTracks(const Fooyin::TrackList& selection);
-
 enum class BandcampRefreshError : quint8
 {
     InvalidPersistedState,
@@ -89,7 +87,6 @@ private:
     bool m_ownsGateway{false};
     QHash<QString, QList<qint64>> m_consumers;
     QSet<qint64> m_unsettled;
-    qsizetype m_anonymousUnsettled{0};
     QQueue<BandcampResolvedTrack> m_pendingWrites;
     BandcampRefreshSummary m_summary;
     bool m_started{false};

@@ -2,10 +2,8 @@
 
 namespace Fooyin::Bandcamp {
 namespace {
-constexpr char UriPrefix[]           = "bandcamp://track/";
-constexpr qsizetype UriPrefixLength  = sizeof(UriPrefix) - 1;
-constexpr qsizetype MaxTrackIdDigits = 19;
-constexpr qsizetype MaxUriLength     = UriPrefixLength + MaxTrackIdDigits;
+constexpr char UriPrefix[]          = "bandcamp://track/";
+constexpr qsizetype UriPrefixLength = sizeof(UriPrefix) - 1;
 } // namespace
 
 QString bandcampTrackUri(qint64 trackId)
@@ -19,24 +17,14 @@ QString bandcampTrackUri(qint64 trackId)
 
 std::optional<qint64> parseBandcampTrackUri(const QString& uri)
 {
-    if(uri.size() <= UriPrefixLength || uri.size() > MaxUriLength || !uri.startsWith(QLatin1StringView{UriPrefix})) {
+    if(uri.size() <= UriPrefixLength || !uri.startsWith(QLatin1StringView{UriPrefix})) {
         return std::nullopt;
     }
 
     const QStringView digits{uri.constData() + UriPrefixLength, uri.size() - UriPrefixLength};
-    if(digits.isEmpty() || digits.front() < u'1' || digits.front() > u'9') {
-        return std::nullopt;
-    }
-    for(const QChar digit : digits) {
-        if(digit < u'0' || digit > u'9') {
-            return std::nullopt;
-        }
-    }
-
-    bool ok              = false;
-    const QString idText = digits.toString();
-    const auto id        = idText.toLongLong(&ok);
-    if(!ok || id <= 0 || QString::number(id) != idText) {
+    bool ok       = false;
+    const auto id = digits.toLongLong(&ok);
+    if(!ok || id <= 0) {
         return std::nullopt;
     }
 

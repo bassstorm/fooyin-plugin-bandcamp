@@ -174,7 +174,7 @@ void RefreshTests::selectionAndOptionsSnapshot()
     LibraryBoundary host;
     const qint64 now = (QDateTime::currentMSecsSinceEpoch() / 1000) * 1000;
     Fooyin::TrackList selected{Fooyin::Track{u"file:///local.mp3"_s}};
-    QVERIFY(!hasSelectedBandcampTracks(selected));
+    QVERIFY(!containsBandcampTrack(selected));
     BandcampRefreshController empty{&service, selected, {}, host.api};
     Capture emptyResult{empty};
     empty.start(now);
@@ -183,7 +183,7 @@ void RefreshTests::selectionAndOptionsSnapshot()
 
     selected.push_back(resident(7, AlbumUrl, now + 3'600'000));
     selected.push_back(selected.back());
-    QVERIFY(hasSelectedBandcampTracks(selected));
+    QVERIFY(containsBandcampTrack(selected));
     OperationOptions options;
     BandcampRefreshController reusable{&service, selected, options, host.api};
     selected.clear();
@@ -330,8 +330,7 @@ void RefreshTests::persistedBoundaryFailuresAndUntrustedExpiry()
     network.setResponder([now](const auto&) { return FakeResponse{.body = album(now + 7'200'000)}; });
     auto track = resident(7, AlbumUrl, now + 7'200'000);
     for(const auto& [property, value] :
-        QList<QPair<QString, QString>>{{BandcampTrackIdProperty, u"8"_s},
-                                       {BandcampSourceUrlProperty, u"https://artist.bandcamp.com/music"_s},
+        QList<QPair<QString, QString>>{{BandcampSourceUrlProperty, u"https://artist.bandcamp.com/music"_s},
                                        {BandcampSourceUrlProperty, {}},
                                        {StreamProviderProperty, u"other"_s},
                                        {BandcampStreamUrlProperty, u"http://t4.bcbits.com/stream/abc?ts=123"_s}}) {
@@ -343,11 +342,12 @@ void RefreshTests::persistedBoundaryFailuresAndUntrustedExpiry()
         QCOMPARE(result.summary.failed, 1);
     }
     auto invalidUri = track;
-    invalidUri.setFilePath(u"bandcamp://track/07"_s);
+    invalidUri.setFilePath(u"bandcamp://track/abc"_s);
     BandcampRefreshController invalid{&service, {invalidUri}, {}, host.api};
     Capture invalidResult{invalid};
     invalid.start(now);
-    QCOMPARE(invalidResult.summary.failed, 1);
+    QCOMPARE(invalidResult.finishes, 1);
+    QCOMPARE(invalidResult.summary.failed, 0);
     QVERIFY(network.requested.empty());
     for(const QString& expiry : {QString{}, u"9223372036854775808"_s, u"1"_s}) {
         auto unknown = track;
@@ -562,9 +562,9 @@ void RefreshTests::localFailuresAreObservableAndLaterRefreshSucceeds()
             [&identities](qint64 id) { identities.append(id); });
     absent.start(now);
     QCOMPARE(absentResult.finishes, 1);
-    QCOMPARE(absentResult.summary.failed, 4);
-    QCOMPARE(identities.count(0), 2);
-    QVERIFY(std::all_of(identities.cbegin(), identities.cend(), [](qint64 id) { return id >= 0; }));
+    QCOMPARE(absentResult.summary.failed, 2);
+    QCOMPARE(identities.size(), 2);
+    QVERIFY(std::all_of(identities.cbegin(), identities.cend(), [](qint64 id) { return id > 0; }));
     QCOMPARE(std::get<BandcampRefreshFailure>(absentResult.outcomes.back()).code,
              BandcampRefreshError::SourceUnavailable);
     QVERIFY(std::any_of(capturedLogs().cbegin(), capturedLogs().cend(), [](const auto& log) {

@@ -365,8 +365,9 @@ class FooyinTrackTests : public QObject
     Q_OBJECT
 
 private slots:
-    void canonicalTrackUriRoundTrips();
+    void parsesTrackUriFormsAndCanonicalRoundTrips();
     void rejectsMalformedTrackUris();
+    void containsBandcampTrackPredicate();
     void projectsTrustedAlbumMetadataWithoutInference();
     void projectsOnlyObservedStreamProperties();
     void partialStreamObservationsPreserveSourceBitDepth_data();
@@ -384,8 +385,6 @@ private slots:
     void serializesSharedGatewaySnapshotsAcrossWrites();
     void cancelsOnlyTheRequestedGatewayWrite();
     void selectsLibraryThenFirstPlaylistOccurrence();
-    void rejectsConflictingPersistedTrackIdMirror_data();
-    void rejectsConflictingPersistedTrackIdMirror();
     void reportsWriteFailuresWithoutMutatingResidents();
     void serializesOnlyWithinOneSubmission_data();
     void serializesOnlyWithinOneSubmission();
@@ -415,13 +414,15 @@ private slots:
     void cancellationDuringPlaylistCreationDoesNotInsert();
     void cancellationDuringInsertionDefersSummaryAndCountsAcceptedBlock();
     void deletingControllerFromIntegrationErrorWithdrawsResolution();
-    void resolvesUniqueBandcampReleaseUrls();
+    void collectsBandcampReleaseUrls();
 };
 
-void FooyinTrackTests::canonicalTrackUriRoundTrips()
+void FooyinTrackTests::parsesTrackUriFormsAndCanonicalRoundTrips()
 {
     QCOMPARE(bandcampTrackUri(1), u"bandcamp://track/1"_s);
     QCOMPARE(parseBandcampTrackUri(u"bandcamp://track/1"_s), std::optional<qint64>{1});
+    QCOMPARE(parseBandcampTrackUri(u"bandcamp://track/07"_s), std::optional<qint64>{7});
+    QCOMPARE(parseBandcampTrackUri(u"bandcamp://track/+7"_s), std::optional<qint64>{7});
 
     constexpr qint64 MaxId = std::numeric_limits<qint64>::max();
     const QString maxUri   = u"bandcamp://track/9223372036854775807"_s;
@@ -435,24 +436,12 @@ void FooyinTrackTests::rejectsMalformedTrackUris()
 {
     const QStringList invalid{
         {},
+        u"bandcamp://track/abc"_s,
         u"bandcamp://track/0"_s,
-        u"bandcamp://track/01"_s,
-        u"bandcamp://track/+1"_s,
         u"bandcamp://track/-1"_s,
+        u"bandcamp://track/9223372036854775808"_s,
         u"Bandcamp://track/1"_s,
         u"bandcamp://Track/1"_s,
-        u"bandcamp://track/9223372036854775808"_s,
-        u"bandcamp://track/1/2"_s,
-        u"bandcamp://track/1/"_s,
-        u"bandcamp://track/1?"_s,
-        u"bandcamp://track/1?x=1"_s,
-        u"bandcamp://track/1#"_s,
-        u"bandcamp://track/1#fragment"_s,
-        u"bandcamp://track:443/1"_s,
-        u"bandcamp://user@track/1"_s,
-        u"bandcamp://track/%31"_s,
-        u"bandcamp://track/1%2F2"_s,
-        u"bandcamp://track/１２"_s,
         u"bandcamp://album/1"_s,
     };
     for(const QString& uri : invalid) {
@@ -476,7 +465,6 @@ void FooyinTrackTests::projectsTrustedAlbumMetadataWithoutInference()
     QVERIFY(track.extraTag(u"COVERART"_s).isEmpty());
     QVERIFY(track.metadataWasRead());
     QVERIFY(!track.hash().isEmpty());
-    QVERIFY(!track.hasExtraProperty(BandcampTrackIdProperty));
 
     const auto properties = track.extraProperties();
     QCOMPARE(properties.value(StreamProviderProperty), u"bandcamp"_s);
@@ -1007,59 +995,6 @@ void FooyinTrackTests::selectsLibraryThenFirstPlaylistOccurrence()
         }
         QCOMPARE(result->newIdentityCount, qsizetype{0});
     }
-}
-
-void FooyinTrackTests::rejectsConflictingPersistedTrackIdMirror_data()
-{
-    mergesOnlyTransportAndPreservesResidentMetadata_data();
-}
-
-void FooyinTrackTests::rejectsConflictingPersistedTrackIdMirror()
-{
-    QFETCH(bool, playlistOnly);
-    LibraryBoundary library;
-    PlaylistBoundary playlists;
-    playlists.supplyResidents(library.api);
-    Fooyin::Track resident = residentWithUserEdits(710);
-    resident.setExtraProperty(BandcampTrackIdProperty, u"43"_s);
-    if(playlistOnly) {
-        playlists.residents = {{resident}};
-    }
-    else {
-        library.residents.push_back(resident);
-    }
-    BandcampLibraryGateway gateway{library.api};
-    QObject receiver;
-    LogCapture capture(u"fy.trace.bandcamp.tracks.debug=true"_s);
-
-    bool completed = false;
-    FooyinTrackCommitOutcome outcome;
-    CorrelationContext correlation;
-    correlation.albumId = 31;
-    submit(
-        gateway, {memberTrack()}, &receiver,
-        [&](FooyinTrackCommitOutcome result) {
-            outcome   = std::move(result);
-            completed = true;
-        },
-        1000, correlation);
-
-    QTRY_VERIFY(completed);
-    const auto* error = std::get_if<FooyinTrackCommitFailure>(&outcome);
-    QVERIFY(error);
-    QCOMPARE(error->code, FooyinTrackCommitErrorCode::InvalidIdentity);
-    QCOMPARE(error->trackId, qint64{42});
-    QCOMPARE(library.writeCalls, 0);
-
-    bool foundFailure = false;
-    for(const CapturedLog& message : capturedLogs()) {
-        if(message.category == u"fy.bandcamp.tracks"_s && message.message.contains(u"track_commit_failed"_s)) {
-            foundFailure = true;
-            QVERIFY(message.message.startsWith(u"album=31 track=42 "_s));
-            QVERIFY(message.message.contains(u"track_commit_failed "_s));
-        }
-    }
-    QVERIFY(foundFailure);
 }
 
 void FooyinTrackTests::reportsWriteFailuresWithoutMutatingResidents()
@@ -2259,25 +2194,45 @@ void FooyinTrackTests::deletingControllerFromIntegrationErrorWithdrawsResolution
     QVERIFY(playlists.blocks.isEmpty());
 }
 
-void FooyinTrackTests::resolvesUniqueBandcampReleaseUrls()
+void FooyinTrackTests::containsBandcampTrackPredicate()
 {
     Fooyin::Track local;
     local.setFilePath(u"/music/local.flac"_s);
 
-    Fooyin::Track nonCanonical = project(standaloneTrack(44));
-    nonCanonical.setExtraProperty(BandcampSourceUrlProperty, u"https://artist.bandcamp.com/album/parent?utm=x"_s);
+    Fooyin::Track withForeignProperties = project(standaloneTrack(44));
+    withForeignProperties.setFilePath(u"/music/copied.flac"_s);
 
-    Fooyin::Track foreignPath = project(standaloneTrack(46));
-    foreignPath.setFilePath(u"/music/copied.flac"_s);
+    Fooyin::Track nonNumeric;
+    nonNumeric.setFilePath(u"bandcamp://track/abc"_s);
+    nonNumeric.setExtraProperty(BandcampSourceUrlProperty, u"https://artist.bandcamp.com/album/parent"_s);
 
-    QVERIFY(!bandcampReleaseUrl(local).has_value());
-    QVERIFY(!bandcampReleaseUrl(nonCanonical).has_value());
-    QVERIFY(!bandcampReleaseUrl(foreignPath).has_value());
+    QVERIFY(!containsBandcampTrack({local}));
+    QVERIFY(!containsBandcampTrack({withForeignProperties}));
+    QVERIFY(!containsBandcampTrack({nonNumeric}));
+    QVERIFY(containsBandcampTrack({local, project(memberTrack(42))}));
+}
 
-    const Fooyin::TrackList tracks{project(memberTrack(42)),     local,
-                                   project(memberTrack(43)),     nonCanonical,
-                                   project(standaloneTrack(45)), project(memberTrack(46))};
-    QCOMPARE(bandcampReleaseUrls(tracks), (QStringList{AlbumSource, TrackSource}));
+void FooyinTrackTests::collectsBandcampReleaseUrls()
+{
+    Fooyin::Track local;
+    local.setFilePath(u"/music/local.flac"_s);
+    Fooyin::Track nonNumeric;
+    nonNumeric.setFilePath(u"bandcamp://track/abc"_s);
+    nonNumeric.setExtraProperty(BandcampSourceUrlProperty, u"https://artist.bandcamp.com/album/parent"_s);
+
+    Fooyin::Track first                = project(memberTrack(42));
+    Fooyin::Track duplicate            = project(memberTrack(43));
+    Fooyin::Track webWithQueryFragment = project(standaloneTrack(45));
+    webWithQueryFragment.setExtraProperty(BandcampSourceUrlProperty,
+                                          u"https://artist.bandcamp.com/track/45?x=1#section"_s);
+    Fooyin::Track empty = project(memberTrack(46));
+    empty.setExtraProperty(BandcampSourceUrlProperty, {});
+    Fooyin::Track nonWeb = project(memberTrack(47));
+    nonWeb.setExtraProperty(BandcampSourceUrlProperty, u"ftp://artist.example.com/release"_s);
+
+    QCOMPARE(bandcampReleaseUrls(
+                 Fooyin::TrackList{first, duplicate, webWithQueryFragment, empty, local, nonNumeric, nonWeb}),
+             (QList<QUrl>{QUrl{AlbumSource}, QUrl{u"https://artist.bandcamp.com/track/45?x=1#section"_s}}));
 }
 
 int runFooyinTrackTests(int argc, char** argv)
