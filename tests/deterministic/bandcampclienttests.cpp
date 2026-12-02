@@ -200,6 +200,30 @@ private slots:
         QCOMPARE(downgradeNetwork.requested.size(), 1);
     }
 
+    void browserUserAgentIsSentOnEveryRedirectHop()
+    {
+        FakeNetworkManager network;
+        network.setResponder([](const QNetworkRequest& request) {
+            if(request.header(QNetworkRequest::UserAgentHeader).toString()
+               != u"Mozilla/5.0 (X11; Linux x86_64; rv:153.0) Gecko/20100101 Firefox/153.0"_s) {
+                return FakeResponse{.status = 403};
+            }
+            if(request.url().host() == u"artist.bandcamp.com"_s) {
+                return FakeResponse{.status = 301, .redirectTarget = QUrl(u"https://shop.artist.com/album/record"_s)};
+            }
+            return FakeResponse{.status = 200, .body = "<html>ok</html>"};
+        });
+        BandcampClient client{&network};
+
+        const Fetched fetched = fetchAndWait(client, AlbumUrl);
+        QVERIFY(fetched.response.has_value());
+        const auto* success = std::get_if<ResolutionSuccess<BandcampFetchResponse>>(&*fetched.response);
+        QVERIFY(success);
+        QCOMPARE(success->value.url, QUrl(u"https://shop.artist.com/album/record"_s));
+        QCOMPARE(success->value.body, QByteArray("<html>ok</html>"));
+        QCOMPARE(network.requested.size(), 2);
+    }
+
     void cancelledRedirectDoesNotStartAnotherRequest()
     {
         FakeNetworkManager network;
