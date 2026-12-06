@@ -486,6 +486,7 @@ private slots:
     void runtimePlaybackPropertiesAreSurfacedAndPersisted();
     void cachedPreparationDoesNotCreateGateway();
     void refreshedPreparationDoesNotWaitForPersistence();
+    void publicationMakesResolvedSiblingReadyInsidePreparedSlot();
     void cancellationDuringPlaybackHandoffSkipsPersistence();
     void invalidAndUnusablePlaybackTransportsFail();
     void serviceDestroyedBeforeStartDoesNotProduceTwoOutcomes();
@@ -1405,6 +1406,50 @@ void PlaybackTests::refreshedPreparationDoesNotWaitForPersistence()
         host.finishWrite(scenario != 2);
         QTRY_VERIFY_WITH_TIMEOUT(fixture.service->findChildren<BandcampPlaybackPreparation*>().isEmpty(), 3000);
     }
+}
+
+void PlaybackTests::publicationMakesResolvedSiblingReadyInsidePreparedSlot()
+{
+    PlaybackLibrary host;
+    FakeNetworkManager network;
+    BandcampResolutionService service{&network};
+    const qint64 now          = (QDateTime::currentMSecsSinceEpoch() / 1000) * 1000;
+    const qint64 firstExpiry  = now + 7'200'000;
+    const qint64 secondExpiry = now + 10'800'000;
+    Fooyin::Track selected    = playbackTrack(now - 60'000);
+    selected.setId(900);
+    Fooyin::Track sibling = playbackTrack(now - 60'000);
+    sibling.setFilePath(u"bandcamp://track/789"_s);
+    sibling.setId(901);
+    host.library = {selected, sibling};
+    network.setResponder([firstExpiry, secondExpiry](const QNetworkRequest&) {
+        return FakeResponse{.body = albumPage(R"({"type":"album","id":40,"title":"Parent"})",
+                                              {playbackEntry(456, firstExpiry), playbackEntry(789, secondExpiry)})};
+    });
+    auto handoff = std::make_shared<BandcampTransportHandoff>();
+    BandcampPlaybackPreparation preparation{&service, selected, {}, host.api, nullptr, nullptr, handoff};
+    std::unique_ptr<BandcampPlaybackPreparation> siblingPreparation;
+    QString siblingStream;
+    int siblingPrepared = 0;
+    connect(&preparation, &BandcampPlaybackPreparation::prepared, &preparation, [&](const QString&) {
+        siblingPreparation = std::make_unique<BandcampPlaybackPreparation>(&service, sibling, OperationOptions{},
+                                                                           host.api, &preparation, nullptr, handoff);
+        connect(siblingPreparation.get(), &BandcampPlaybackPreparation::prepared, siblingPreparation.get(),
+                [&](const QString& stream) {
+                    ++siblingPrepared;
+                    siblingStream = stream;
+                });
+        siblingPreparation->start(now);
+    });
+    preparation.start(now);
+
+    QTRY_COMPARE(network.requested.size(), 1);
+    QTRY_COMPARE(siblingPrepared, 1);
+    QCOMPARE(siblingStream, playbackStream(secondExpiry));
+    QTRY_COMPARE(host.writes.size(), std::size_t{1});
+    QCOMPARE(host.writes.front().size(), std::size_t{2});
+    QVERIFY(!host.pending->future().isFinished());
+    host.finishWrite(true);
 }
 
 void PlaybackTests::cancellationDuringPlaybackHandoffSkipsPersistence()

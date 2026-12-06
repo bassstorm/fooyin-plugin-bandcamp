@@ -6,6 +6,8 @@
 #include <QObject>
 #include <QPointer>
 
+#include <memory>
+
 namespace Fooyin::Bandcamp {
 class BandcampPlaybackPreparation final : public QObject
 {
@@ -14,7 +16,8 @@ class BandcampPlaybackPreparation final : public QObject
 public:
     BandcampPlaybackPreparation(BandcampResolutionService* service, Fooyin::Track track, OperationOptions options,
                                 FooyinLibraryApi libraryApi, QObject* parent = nullptr,
-                                BandcampLibraryGateway* sharedGateway = nullptr);
+                                BandcampLibraryGateway* sharedGateway                      = nullptr,
+                                std::shared_ptr<BandcampTransportHandoff> transportHandoff = {});
     ~BandcampPlaybackPreparation() override;
 
     void start(qint64 nowMs);
@@ -36,6 +39,7 @@ private:
     OperationOptions m_options;
     FooyinLibraryApi m_libraryApi;
     QPointer<BandcampLibraryGateway> m_gateway;
+    std::shared_ptr<BandcampTransportHandoff> m_transportHandoff;
     quint64 m_gatewayRequest{0};
     bool m_ownsGateway{false};
     BandcampOperationId m_operationId{0};

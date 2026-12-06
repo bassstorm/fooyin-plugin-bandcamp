@@ -98,6 +98,7 @@ struct BandcampPlaybackBridge::State
     FooyinLibraryApi libraryApi;
     QPointer<BandcampLibraryGateway> persistenceGateway;
     QPointer<QObject> persistenceContext;
+    std::shared_ptr<BandcampTransportHandoff> transportHandoff;
     std::mutex persistenceMutex;
     std::atomic_bool shuttingDown{false};
     std::stop_source shutdownSource;
@@ -171,7 +172,8 @@ void beginPreparation(const std::shared_ptr<BandcampPlaybackBridge::State>& stat
     waiter->changed.notify_all();
 
     auto* operation = new BandcampPlaybackPreparation{
-        state->service, track, options, state->libraryApi, state->service, state->persistenceGateway.data()};
+        state->service,         track, options, state->libraryApi, state->service, state->persistenceGateway.data(),
+        state->transportHandoff};
     {
         const std::scoped_lock lock{state->operationsMutex, waiter->mutex};
         if(state->shuttingDown.load(std::memory_order_acquire) || waiter->cancelled || waiter->completed) {
@@ -246,7 +248,8 @@ BandcampPlaybackBridge::BandcampPlaybackBridge(BandcampResolutionService* servic
                                                std::shared_ptr<Fooyin::AudioLoader> audioLoader,
                                                Fooyin::RemoteIoService* remoteIo, Fooyin::SettingsManager* settings,
                                                FooyinLibraryApi libraryApi, BandcampLibraryGateway* persistenceGateway,
-                                               QObject* persistenceContext)
+                                               QObject* persistenceContext,
+                                               std::shared_ptr<BandcampTransportHandoff> transportHandoff)
     : m_state{std::make_shared<State>()}
 {
     m_state->service            = service;
@@ -256,6 +259,7 @@ BandcampPlaybackBridge::BandcampPlaybackBridge(BandcampResolutionService* servic
     m_state->libraryApi         = std::move(libraryApi);
     m_state->persistenceGateway = persistenceGateway;
     m_state->persistenceContext = persistenceContext;
+    m_state->transportHandoff   = std::move(transportHandoff);
 }
 
 BandcampPlaybackBridge::~BandcampPlaybackBridge() = default;

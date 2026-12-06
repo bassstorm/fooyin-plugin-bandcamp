@@ -41,7 +41,8 @@ public:
     BandcampPlaybackBridge(BandcampResolutionService* service, std::shared_ptr<Fooyin::AudioLoader> audioLoader,
                            Fooyin::RemoteIoService* remoteIo, Fooyin::SettingsManager* settings,
                            FooyinLibraryApi libraryApi, BandcampLibraryGateway* persistenceGateway = nullptr,
-                           QObject* persistenceContext = nullptr);
+                           QObject* persistenceContext                                = nullptr,
+                           std::shared_ptr<BandcampTransportHandoff> transportHandoff = {});
     ~BandcampPlaybackBridge();
 
     [[nodiscard]] std::shared_ptr<Fooyin::AudioLoader> audioLoader() const;

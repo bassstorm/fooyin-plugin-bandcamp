@@ -26,7 +26,12 @@ const QString AlbumSource{u"https://artist.bandcamp.com/album/parent"_s};
 const QString TrackSource{u"https://artist.bandcamp.com/track/solo"_s};
 const QString SignedStream{u"https://t4.bcbits.com/stream/0123456789abcdef0123456789abcdef?token=one&ts=1793621993"_s};
 const QString OtherSignedStream{
-    u"https://t4.bcbits.com/stream/fedcba9876543210fedcba9876543210?token=two&ts=1793622993"_s};
+    u"https://t4.bcbits.com/stream/fedcba9876543210fedcba9876543210?token=two&ts=4102444800"_s};
+
+QString signedStream(qint64 expiryMs, const QString& token = u"token"_s)
+{
+    return u"https://t4.bcbits.com/stream/batch?"_s + token + u"=private&ts="_s + QString::number(expiryMs / 1000);
+}
 
 BandcampResolvedTrack memberTrack(qint64 id = 42, QString stream = SignedStream)
 {
@@ -49,6 +54,12 @@ BandcampResolvedTrack memberTrack(qint64 id = 42, QString stream = SignedStream)
     album.trackTotal  = 8;
 
     return {std::move(track), std::move(album)};
+}
+
+BandcampResolvedTransport resolvedTransport(BandcampResolvedTrack resolved)
+{
+    return {resolved.track.id, resolved.track.sourceUrl, resolved.track.streamUrl,
+            bandcampStreamExpiryMs(resolved.track.streamUrl).value_or(0)};
 }
 
 BandcampResolvedTrack standaloneTrack(qint64 id = 43)
@@ -383,6 +394,8 @@ private slots:
     void updatesStreamPropertiesFromFirstPlaylistResident();
     void logsStreamPropertyDeltasAtDebugWithoutTrace();
     void serializesSharedGatewaySnapshotsAcrossWrites();
+    void refreshesResidentReleaseTransportInOneWrite();
+    void passiveTransportHandoffRetainsBestUsableLocator();
     void cancelsOnlyTheRequestedGatewayWrite();
     void selectsLibraryThenFirstPlaylistOccurrence();
     void reportsWriteFailuresWithoutMutatingResidents();
@@ -880,10 +893,11 @@ void FooyinTrackTests::serializesSharedGatewaySnapshotsAcrossWrites()
     FooyinTrackCommitOutcome refreshOutcome;
     FooyinTrackCommitOutcome propertiesOutcome;
     BandcampResolvedTrack refreshed = memberTrack(42, OtherSignedStream);
-    gateway.refreshTransport(refreshed, &receiver, {.trackId = 42}, [&](FooyinTrackCommitOutcome result) {
-        refreshOutcome   = std::move(result);
-        refreshCompleted = true;
-    });
+    gateway.refreshReleaseTransport({resolvedTransport(refreshed)}, &receiver, {.trackId = 42},
+                                    [&](FooyinTrackCommitOutcome result) {
+                                        refreshOutcome   = std::move(result);
+                                        refreshCompleted = true;
+                                    });
     BandcampStreamProperties properties;
     properties.codec   = u"AAC"_s;
     properties.bitrate = 256;
@@ -911,6 +925,135 @@ void FooyinTrackTests::serializesSharedGatewaySnapshotsAcrossWrites()
     QTRY_VERIFY(propertiesCompleted);
     QVERIFY(std::holds_alternative<FooyinTrackCommitSuccess>(refreshOutcome));
     QVERIFY(std::holds_alternative<FooyinTrackCommitSuccess>(propertiesOutcome));
+}
+
+void FooyinTrackTests::refreshesResidentReleaseTransportInOneWrite()
+{
+    const qint64 nowMs       = (QDateTime::currentMSecsSinceEpoch() / 1000) * 1000;
+    const qint64 oldExpiry   = nowMs + 7'200'000;
+    const qint64 freshExpiry = nowMs + 10'800'000;
+    LibraryBoundary library;
+    PlaylistBoundary playlists;
+    playlists.supplyResidents(library.api);
+
+    Fooyin::Track changed = residentWithUserEdits(801);
+    setBandcampTransport(changed, memberTrack(42, signedStream(oldExpiry, u"old"_s)).track);
+    changed.setCodec(u"Resident codec"_s);
+    changed.setEncoding(u"Resident encoding"_s);
+    changed.setSampleRate(96'000);
+    changed.setChannels(2);
+    changed.setBitDepth(24);
+    changed.setBitrate(320);
+    library.residents = {changed};
+
+    Fooyin::Track newer = project(memberTrack(43, signedStream(nowMs + 14'400'000, u"resident"_s)));
+    newer.setId(802);
+    newer.setTitle(u"Newer resident"_s);
+    Fooyin::Track unchanged = project(memberTrack(44, signedStream(freshExpiry, u"same"_s)));
+    unchanged.setId(803);
+    Fooyin::Track expired = project(memberTrack(45, signedStream(oldExpiry, u"expired-old"_s)));
+    expired.setId(804);
+    playlists.residents = {{newer, unchanged, expired}};
+    library.makeWriteAvailable();
+
+    BandcampLibraryGateway gateway{library.api};
+    QObject receiver;
+    FooyinTrackCommitOutcome outcome;
+    bool completed = false;
+    gateway.refreshReleaseTransport({resolvedTransport(memberTrack(42, signedStream(freshExpiry, u"fresh"_s))),
+                                     resolvedTransport(memberTrack(43, signedStream(nowMs + 8'000'000, u"older"_s))),
+                                     resolvedTransport(memberTrack(44, signedStream(freshExpiry, u"same"_s))),
+                                     resolvedTransport(memberTrack(45, signedStream(nowMs - 60'000, u"expired"_s))),
+                                     resolvedTransport(memberTrack(46, signedStream(freshExpiry)))},
+                                    &receiver, {.albumId = 77, .trackId = 42}, [&](FooyinTrackCommitOutcome result) {
+                                        outcome   = std::move(result);
+                                        completed = true;
+                                    });
+
+    QTRY_COMPARE(library.writeCalls, 1);
+    QCOMPARE(library.snapshotCalls, 1);
+    QCOMPARE(playlists.snapshotCalls, 1);
+    QCOMPARE(library.writeInputs.front().size(), std::size_t{1});
+    const Fooyin::Track written = library.writeInputs.front().front();
+    QCOMPARE(written.id(), 801);
+    QCOMPARE(written.title(), u"User-edited title"_s);
+    QCOMPARE(written.extraTag(u"MOOD"_s), QStringList{u"User mood"_s});
+    QCOMPARE(written.codec(), u"Resident codec"_s);
+    QCOMPARE(written.encoding(), u"Resident encoding"_s);
+    QCOMPARE(written.sampleRate(), 96'000);
+    QCOMPARE(written.channels(), 2);
+    QCOMPARE(written.bitDepth(), 24);
+    QCOMPARE(written.bitrate(), 320);
+    QCOMPARE(written.extraProperties().value(BandcampStreamUrlProperty), signedStream(freshExpiry, u"fresh"_s));
+    library.finishWrite(0, {Fooyin::WriteState::Completed, 1, 0});
+    QTRY_VERIFY(completed);
+    QVERIFY(std::holds_alternative<FooyinTrackCommitSuccess>(outcome));
+    const auto& success = std::get<FooyinTrackCommitSuccess>(outcome);
+    QCOMPARE(success.updatedResidentCount, qsizetype{1});
+    QCOMPARE(success.tracks.size(), qsizetype{1});
+    QCOMPARE(success.tracks.front().id(), 801);
+
+    bool batchNoopCompleted = false;
+    FooyinTrackCommitOutcome batchNoopOutcome;
+    gateway.refreshReleaseTransport({resolvedTransport(memberTrack(998, signedStream(freshExpiry)))}, &receiver,
+                                    {.trackId = 998}, [&](FooyinTrackCommitOutcome result) {
+                                        batchNoopOutcome   = std::move(result);
+                                        batchNoopCompleted = true;
+                                    });
+    QTRY_VERIFY(batchNoopCompleted);
+    QVERIFY(std::holds_alternative<FooyinTrackCommitSuccess>(batchNoopOutcome));
+    QCOMPARE(std::get<FooyinTrackCommitSuccess>(batchNoopOutcome).updatedResidentCount, qsizetype{0});
+    QVERIFY(std::get<FooyinTrackCommitSuccess>(batchNoopOutcome).tracks.empty());
+    QCOMPARE(library.writeCalls, 1);
+}
+
+void FooyinTrackTests::passiveTransportHandoffRetainsBestUsableLocator()
+{
+    const qint64 nowMs = (QDateTime::currentMSecsSinceEpoch() / 1000) * 1000;
+    BandcampTransportHandoff handoff;
+    const auto shorter = resolvedTransport(memberTrack(42, signedStream(nowMs + 7'200'000, u"shorter"_s)));
+    const auto longer  = resolvedTransport(memberTrack(42, signedStream(nowMs + 10'800'000, u"longer"_s)));
+
+    handoff.publish({longer}, nowMs);
+    handoff.publish({shorter}, nowMs);
+    QCOMPARE(handoff.find(42, nowMs, 60'000), std::optional<QString>{longer.streamUrl});
+    QVERIFY(!handoff.find(42, nowMs, 14'400'000));
+
+    const auto retentionBatch = [nowMs](qint64 firstId, const QString& marker) {
+        QList<BandcampResolvedTransport> batch;
+        for(qint64 id = firstId; id < firstId + 5; ++id) {
+            batch.append(
+                {id, AlbumSource, signedStream(nowMs + 7'200'000, marker + QString::number(id)), nowMs + 7'200'000});
+        }
+        return batch;
+    };
+    BandcampTransportHandoff generations;
+    generations.publish(retentionBatch(301, u"batch1"_s), nowMs);
+    generations.publish(retentionBatch(306, u"batch2"_s), nowMs);
+    for(int read = 0; read < 3; ++read) {
+        for(qint64 id = 301; id <= 305; ++id) {
+            QVERIFY(generations.find(id, nowMs, 60'000));
+        }
+    }
+    generations.publish({}, nowMs);
+    generations.publish({{320, AlbumSource, signedStream(nowMs - 1'000), nowMs - 1'000}}, nowMs);
+    for(qint64 id = 306; id <= 310; ++id) {
+        QVERIFY(generations.find(id, nowMs, 60'000));
+    }
+    generations.publish(retentionBatch(311, u"batch3"_s), nowMs);
+    for(qint64 id = 301; id <= 305; ++id) {
+        QVERIFY(!generations.find(id, nowMs, 60'000));
+    }
+    for(qint64 id = 306; id <= 315; ++id) {
+        QVERIFY(generations.find(id, nowMs, 60'000));
+    }
+
+    BandcampTransportHandoff expiring;
+    expiring.publish({{321, AlbumSource, signedStream(nowMs + 1'000), nowMs + 1'000}}, nowMs);
+    QVERIFY(!expiring.find(321, nowMs + 1'000, 0));
+
+    handoff.clear();
+    QVERIFY(!handoff.find(42, nowMs, 60'000));
 }
 
 void FooyinTrackTests::cancelsOnlyTheRequestedGatewayWrite()

@@ -9,6 +9,7 @@
 // Collects every Qt log message while in scope. Filter rules are applied for the scope and reset afterwards.
 struct CapturedLog
 {
+    QtMsgType type{QtDebugMsg};
     QString category;
     QString message;
 };
@@ -31,10 +32,10 @@ inline QList<CapturedLog> capturedLogsSnapshot()
     return capturedLogs();
 }
 
-inline void captureLog(QtMsgType, const QMessageLogContext& context, const QString& message)
+inline void captureLog(QtMsgType type, const QMessageLogContext& context, const QString& message)
 {
     const std::scoped_lock lock{capturedLogsMutex()};
-    capturedLogs().append({QString::fromLatin1(context.category), message});
+    capturedLogs().append({type, QString::fromLatin1(context.category), message});
 }
 
 class LogCapture

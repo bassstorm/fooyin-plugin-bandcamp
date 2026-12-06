@@ -14,6 +14,7 @@ add_executable(bandcamp_deterministic_tests
     bandcampimportpipelinetests.cpp
     bandcamprefreshcontrollertests.cpp
     bandcampplaybacktests.cpp
+    bandcampprefetchcontrollertests.cpp
 )
 
 target_link_libraries(bandcamp_deterministic_tests PRIVATE bandcamp_fooyin bandcamp_core Fooyin::Core Qt6::Core Qt6::Test)

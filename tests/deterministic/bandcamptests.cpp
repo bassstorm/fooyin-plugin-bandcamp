@@ -222,6 +222,7 @@ private slots:
         QCOMPARE(values.discographyOrder, BandcampDiscographyOrder::Default);
         QCOMPARE(values.prePlaybackRefreshWindowMinutes, DefaultRefreshWindowMinutes);
         QVERIFY(!values.probeStreamsOnImport);
+        QVERIFY(values.prefetchUpcomingReleases);
     }
 
     void roundTrip()
@@ -229,8 +230,8 @@ private slots:
         const auto path = m_dir.filePath(u"roundtrip.ini"_s);
         {
             QSettings settings(path, QSettings::IniFormat);
-            saveBandcampSettings(
-                settings, {5, 25000, BandcampDiscographyOrder::Descending, MinRefreshWindowMinutes, 7, 1500, true});
+            saveBandcampSettings(settings, {5, 25000, BandcampDiscographyOrder::Descending, MinRefreshWindowMinutes, 7,
+                                            1500, true, false});
         }
         QSettings settings(path, QSettings::IniFormat);
         const auto values = loadBandcampSettings(settings);
@@ -241,6 +242,7 @@ private slots:
         QCOMPARE(values.discographyOrder, BandcampDiscographyOrder::Descending);
         QCOMPARE(values.prePlaybackRefreshWindowMinutes, MinRefreshWindowMinutes);
         QVERIFY(values.probeStreamsOnImport);
+        QVERIFY(!values.prefetchUpcomingReleases);
     }
 
     void outOfRangeIsClamped()
@@ -285,6 +287,7 @@ private slots:
         settings.setValue(DiscographyOrderKey, u"later"_s);
         settings.setValue(PrePlaybackRefreshWindowKey, u"never"_s);
         settings.setValue(ProbeStreamsOnImportKey, u"sometimes"_s);
+        settings.setValue(PrefetchUpcomingReleasesKey, u"perhaps"_s);
         const auto values = loadBandcampSettings(settings);
         QCOMPARE(values.parallelism, DefaultParallelism);
         QCOMPARE(values.attemptTimeoutMs, DefaultAttemptTimeoutMs);
@@ -292,6 +295,7 @@ private slots:
         QCOMPARE(values.attemptCooldownMs, DefaultAttemptCooldownMs);
         QCOMPARE(values.discographyOrder, BandcampDiscographyOrder::Default);
         QVERIFY(!values.probeStreamsOnImport);
+        QVERIFY(values.prefetchUpcomingReleases);
         QCOMPARE(values.prePlaybackRefreshWindowMinutes, DefaultRefreshWindowMinutes);
     }
 
@@ -346,6 +350,7 @@ int runParserTests(int argc, char** argv);
 int runFooyinTrackTests(int argc, char** argv);
 int runRefreshTests(int argc, char** argv);
 int runPlaybackTests(int argc, char** argv);
+int runPrefetchControllerTests(int argc, char** argv);
 int runImportPipelineTests(int argc, char** argv);
 
 int main(int argc, char** argv)
@@ -378,6 +383,9 @@ int main(int argc, char** argv)
         if(qstrcmp(argv[1], "--playback-tests") == 0) {
             return runPlaybackTests(argc - 1, argv + 1);
         }
+        if(qstrcmp(argv[1], "--prefetch-tests") == 0) {
+            return runPrefetchControllerTests(argc - 1, argv + 1);
+        }
         if(qstrcmp(argv[1], "--import-pipeline-tests") == 0) {
             return runImportPipelineTests(argc - 1, argv + 1);
         }
@@ -401,6 +409,7 @@ int main(int argc, char** argv)
     status |= runFooyinTrackTests(argc, argv);
     status |= runRefreshTests(argc, argv);
     status |= runPlaybackTests(argc, argv);
+    status |= runPrefetchControllerTests(argc, argv);
     status |= runImportPipelineTests(argc, argv);
     return status;
 }

@@ -137,10 +137,11 @@ void BandcampRefreshController::acceptScope(const BandcampScopeResult& result)
     const QPointer<BandcampRefreshController> guard{this};
     const auto ids      = m_consumers.take(result.page.url);
     const auto* success = std::get_if<ResolutionSuccess<BandcampResolvedData>>(&result.outcome);
-    std::optional<BandcampResolvedTrackLookup> tracks;
+    BandcampProjectedReleaseTransports projected;
     if(success) {
-        tracks.emplace(success->value);
+        projected = projectReleaseTransports(success->value, QDateTime::currentMSecsSinceEpoch());
     }
+    QList<qint64> awaiting;
     for(qint64 id : ids) {
         if(m_stopping || std::holds_alternative<ResolutionCancelled>(result.outcome)) {
             settle(id, BandcampRefreshCancelled{});
@@ -149,47 +150,37 @@ void BandcampRefreshController::acceptScope(const BandcampScopeResult& result)
             const auto& error = std::get<ResolutionFailure>(result.outcome).error;
             settle(id, BandcampRefreshFailure{BandcampRefreshError::ResolutionFailed, error.reason, error}, true);
         }
+        else if(!projected.listedTrackIds.contains(id)) {
+            settle(id, BandcampRefreshFailure{BandcampRefreshError::MissingSelectedTrack,
+                                              QStringLiteral("The release no longer lists the selected track.")});
+        }
+        else if(!projected.find(id)) {
+            settle(id, BandcampRefreshFailure{BandcampRefreshError::UnusableRefreshedExpiry,
+                                              QStringLiteral("The refreshed stream has no usable future expiry.")});
+        }
         else {
-            auto matched = tracks->find(id);
-            if(!matched) {
-                settle(id, BandcampRefreshFailure{BandcampRefreshError::MissingSelectedTrack,
-                                                  QStringLiteral("The release no longer lists the selected track.")});
-            }
-            else {
-                const auto expiry = bandcampStreamExpiryMs(matched->track.streamUrl);
-                if(!expiry || *expiry <= QDateTime::currentMSecsSinceEpoch()) {
-                    settle(id,
-                           BandcampRefreshFailure{BandcampRefreshError::UnusableRefreshedExpiry,
-                                                  QStringLiteral("The refreshed stream has no usable future expiry.")});
-                }
-                else {
-                    m_pendingWrites.enqueue(std::move(*matched));
-                }
-            }
+            awaiting.append(id);
         }
         if(!guard) {
             return;
         }
+    }
+    if(!awaiting.isEmpty()) {
+        m_pendingWrites.enqueue({std::move(projected.transports), std::move(awaiting), projected.albumId});
     }
     pump();
 }
 
 void BandcampRefreshController::pump()
 {
-    if(m_writingTrackId || m_finished) {
+    if(!m_writingConsumers.isEmpty() || m_finished) {
         return;
     }
     if(m_stopping || m_pendingWrites.isEmpty()) {
         finishIfReady();
         return;
     }
-    auto track         = m_pendingWrites.dequeue();
-    const auto id      = track.track.id;
-    const auto context = CorrelationContext{.albumId = track.album ? track.album->id : 0, .trackId = id};
-    m_writingTrackId   = id;
-    const QPointer<BandcampRefreshController> guard{this};
     if(!m_gateway && !m_ownsGateway) {
-        m_writingTrackId = 0;
         stopWithFailure(
             {BandcampRefreshError::SourceUnavailable, QStringLiteral("The library service is unavailable.")});
         return;
@@ -197,30 +188,53 @@ void BandcampRefreshController::pump()
     if(!m_gateway) {
         m_gateway = new BandcampLibraryGateway{std::move(m_libraryApi), this};
     }
-    m_gatewayRequest
-        = m_gateway->refreshTransport(std::move(track), this, context, [guard, id](FooyinTrackCommitOutcome outcome) {
-              if(!guard) {
-                  return;
-              }
-              guard->m_gatewayRequest = 0;
-              if(const auto* success = std::get_if<FooyinTrackCommitSuccess>(&outcome)) {
-                  guard->settle(id, success->updatedResidentCount > 0 ? BandcampRefreshSuccess::Updated
-                                                                      : BandcampRefreshSuccess::Unchanged);
-              }
-              else if(std::get<FooyinTrackCommitFailure>(outcome).code == FooyinTrackCommitErrorCode::Cancelled) {
-                  guard->settle(id, BandcampRefreshCancelled{});
-              }
-              else {
-                  guard->settle(id,
-                                BandcampRefreshFailure{BandcampRefreshError::WriteFailed,
-                                                       std::get<FooyinTrackCommitFailure>(outcome).reason},
-                                true);
-              }
-              if(guard) {
-                  guard->m_writingTrackId = 0;
-                  guard->pump();
-              }
-          });
+    auto write         = m_pendingWrites.dequeue();
+    m_writingConsumers = write.consumers;
+    const QPointer<BandcampRefreshController> guard{this};
+    const CorrelationContext context{.albumId = write.albumId};
+    m_gatewayRequest = m_gateway->refreshReleaseTransport(
+        std::move(write.transports), this, context,
+        [guard, consumers = std::move(write.consumers)](FooyinTrackCommitOutcome outcome) {
+            if(!guard) {
+                return;
+            }
+            guard->m_gatewayRequest = 0;
+            guard->m_writingConsumers.clear();
+            if(const auto* success = std::get_if<FooyinTrackCommitSuccess>(&outcome)) {
+                guard->m_residentsUpdated += success->updatedResidentCount;
+                QSet<qint64> written;
+                for(const Fooyin::Track& track : success->tracks) {
+                    if(const auto id = parseBandcampTrackUri(track.filepath())) {
+                        written.insert(*id);
+                    }
+                }
+                for(qint64 id : consumers) {
+                    guard->settle(id, written.contains(id) ? BandcampRefreshSuccess::Updated
+                                                           : BandcampRefreshSuccess::Unchanged);
+                    if(!guard) {
+                        return;
+                    }
+                }
+            }
+            else if(std::get<FooyinTrackCommitFailure>(outcome).code == FooyinTrackCommitErrorCode::Cancelled) {
+                for(qint64 id : consumers) {
+                    guard->settle(id, BandcampRefreshCancelled{});
+                    if(!guard) {
+                        return;
+                    }
+                }
+            }
+            else {
+                const auto& reason = std::get<FooyinTrackCommitFailure>(outcome).reason;
+                for(qint64 id : consumers) {
+                    guard->settle(id, BandcampRefreshFailure{BandcampRefreshError::WriteFailed, reason}, true);
+                    if(!guard) {
+                        return;
+                    }
+                }
+            }
+            guard->pump();
+        });
 }
 
 void BandcampRefreshController::settle(qint64 id, BandcampRefreshOutcome outcome, bool alreadyLogged)
@@ -290,10 +304,12 @@ void BandcampRefreshController::cancel()
         return;
     }
     const auto pending = std::exchange(m_pendingWrites, {});
-    for(const auto& track : pending) {
-        settle(track.track.id, BandcampRefreshCancelled{});
-        if(!guard) {
-            return;
+    for(const auto& write : pending) {
+        for(qint64 id : write.consumers) {
+            settle(id, BandcampRefreshCancelled{});
+            if(!guard) {
+                return;
+            }
         }
     }
     if(!m_summary.operationId) {
@@ -343,8 +359,9 @@ void BandcampRefreshController::stopWithFailure(BandcampRefreshFailure error)
         m_sourceFinished = true;
     }
     const auto unsettled = m_unsettled;
+    const auto writing   = m_writingConsumers;
     for(qint64 id : unsettled) {
-        if(id != m_writingTrackId) {
+        if(!writing.contains(id)) {
             settle(id, error, true);
             if(!guard) {
                 return;
@@ -356,7 +373,7 @@ void BandcampRefreshController::stopWithFailure(BandcampRefreshFailure error)
 
 void BandcampRefreshController::finishIfReady()
 {
-    if(m_finished || !m_started || !m_sourceFinished || m_writingTrackId || !m_unsettled.isEmpty()
+    if(m_finished || !m_started || !m_sourceFinished || !m_writingConsumers.isEmpty() || !m_unsettled.isEmpty()
        || !m_pendingWrites.isEmpty()) {
         return;
     }
@@ -367,7 +384,8 @@ void BandcampRefreshController::finishIfReady()
         {DiagnosticField::number(QStringLiteral("updated"), summary.updated),
          DiagnosticField::number(QStringLiteral("unchanged"), summary.unchanged),
          DiagnosticField::number(QStringLiteral("failed"), summary.failed),
-         DiagnosticField::number(QStringLiteral("cancelled"), summary.cancelled)});
+         DiagnosticField::number(QStringLiteral("cancelled"), summary.cancelled),
+         DiagnosticField::number(QStringLiteral("residents_updated"), m_residentsUpdated)});
     emit finished(summary);
 }
 } // namespace Fooyin::Bandcamp

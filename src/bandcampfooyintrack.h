@@ -9,6 +9,7 @@
 
 #include <QHash>
 #include <QList>
+#include <QSet>
 #include <QStringList>
 #include <QUrl>
 
@@ -42,6 +43,14 @@ struct BandcampPersistedTransport
     BandcampStreamExpiry expiry;
 };
 
+struct BandcampResolvedTransport
+{
+    qint64 trackId{0};
+    QString sourceUrl;
+    QString streamUrl;
+    qint64 expiryMs{0};
+};
+
 struct BandcampStreamProperties
 {
     QString codec;
@@ -68,15 +77,37 @@ struct BandcampTransportFailure
 
 using BandcampPersistedTransportResult = std::variant<BandcampPersistedTransport, BandcampTransportFailure>;
 
-class BandcampResolvedTrackLookup
+struct BandcampProjectedReleaseTransports
+{
+    QList<BandcampResolvedTransport> transports; // Usable (valid future expiry) locators in release order.
+    QSet<qint64> listedTrackIds;                 // Every track the release lists, usable or not.
+    qint64 albumId{0};
+
+    // Returns nullptr when the release doesn't list the track or its stream is unusable.
+    [[nodiscard]] const BandcampResolvedTransport* find(qint64 trackId) const;
+};
+
+[[nodiscard]] BandcampProjectedReleaseTransports projectReleaseTransports(const BandcampResolvedData& data,
+                                                                          qint64 nowMs);
+
+// Main-thread only: a plain hash table without synchronization.
+class BandcampTransportHandoff
 {
 public:
-    explicit BandcampResolvedTrackLookup(const BandcampResolvedData& data);
-    [[nodiscard]] std::optional<BandcampResolvedTrack> find(qint64 id) const;
+    void publish(const QList<BandcampResolvedTransport>& transports, qint64 nowMs);
+    [[nodiscard]] std::optional<QString> find(qint64 trackId, qint64 nowMs, qint64 refreshWindowMs) const;
+    void clear();
 
 private:
-    QHash<qint64, const BandcampTrack*> m_tracks;
-    const BandcampAlbumMetadata* m_album{nullptr};
+    struct Entry
+    {
+        QString streamUrl;
+        qint64 expiryMs{0};
+        quint64 generation{0};
+    };
+
+    QHash<qint64, Entry> m_entries;
+    quint64 m_generation{0};
 };
 
 [[nodiscard]] Fooyin::Track makeFooyinTrack(const BandcampResolvedTrack& resolved,
@@ -88,6 +119,7 @@ private:
                                                                        const Fooyin::AudioFormat& format);
 void applyBandcampStreamProperties(Fooyin::Track& track, const BandcampStreamProperties& properties);
 void setBandcampTransport(Fooyin::Track& track, const BandcampTrack& source);
+void setBandcampTransport(Fooyin::Track& track, const BandcampResolvedTransport& transport);
 [[nodiscard]] std::optional<qint64> bandcampStreamExpiryMs(const QString& streamUrl);
 [[nodiscard]] BandcampPersistedTransportResult readBandcampPersistedTransport(const Fooyin::Track& track, qint64 id);
 [[nodiscard]] bool bandcampRefreshNeeded(BandcampStreamExpiry expiry, qint64 nowMs, qint64 windowMs);

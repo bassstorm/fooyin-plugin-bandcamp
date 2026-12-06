@@ -87,6 +87,8 @@ add_library(bandcamp_fooyin STATIC
     src/bandcampstreamprobe.h
     src/bandcamprefreshcontroller.cpp
     src/bandcamprefreshcontroller.h
+    src/bandcampprefetchcontroller.cpp
+    src/bandcampprefetchcontroller.h
     src/bandcampprogressdialog.cpp
     src/bandcampprogressdialog.h
     src/bandcampremotestream.h

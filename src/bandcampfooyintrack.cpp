@@ -8,6 +8,7 @@
 #include <QUrl>
 #include <QUrlQuery>
 
+#include <algorithm>
 #include <limits>
 #include <utility>
 
@@ -31,29 +32,86 @@ std::optional<BandcampPageUrl> canonicalReleaseSource(const QString& text)
 }
 } // namespace
 
-BandcampResolvedTrackLookup::BandcampResolvedTrackLookup(const BandcampResolvedData& data)
+const BandcampResolvedTransport* BandcampProjectedReleaseTransports::find(qint64 trackId) const
 {
+    const auto transport = std::ranges::find(transports, trackId, &BandcampResolvedTransport::trackId);
+    return transport == transports.cend() ? nullptr : &*transport;
+}
+
+BandcampProjectedReleaseTransports projectReleaseTransports(const BandcampResolvedData& data, qint64 nowMs)
+{
+    BandcampProjectedReleaseTransports projected;
+    const auto append = [&projected, nowMs](const BandcampTrack& track) {
+        projected.listedTrackIds.insert(track.id);
+        const auto expiry = bandcampStreamExpiryMs(track.streamUrl);
+        if(!expiry || *expiry <= nowMs) {
+            return;
+        }
+        projected.transports.append({track.id, track.sourceUrl, track.streamUrl, *expiry});
+    };
+
     if(const auto* album = std::get_if<BandcampAlbum>(&data)) {
-        m_album = &album->metadata;
-        m_tracks.reserve(album->tracks.size());
+        projected.albumId = album->metadata.id;
+        projected.transports.reserve(album->tracks.size());
         for(const BandcampTrack& track : album->tracks) {
-            m_tracks.insert(track.id, &track);
+            append(track);
         }
     }
     else {
-        const auto& track = std::get<BandcampResolvedTrack>(data);
-        m_tracks.insert(track.track.id, &track.track);
-        m_album = track.album ? &*track.album : nullptr;
+        const auto& resolved = std::get<BandcampResolvedTrack>(data);
+        if(resolved.album) {
+            projected.albumId = resolved.album->id;
+        }
+        append(resolved.track);
+    }
+    return projected;
+}
+
+void BandcampTransportHandoff::publish(const QList<BandcampResolvedTransport>& transports, qint64 nowMs)
+{
+    if(std::none_of(transports.cbegin(), transports.cend(),
+                    [nowMs](const BandcampResolvedTransport& transport) { return transport.expiryMs > nowMs; })) {
+        return;
+    }
+
+    ++m_generation;
+    for(const BandcampResolvedTransport& transport : transports) {
+        if(transport.expiryMs <= nowMs) {
+            continue;
+        }
+
+        auto existing = m_entries.find(transport.trackId);
+        if(existing != m_entries.end() && existing->expiryMs >= transport.expiryMs) {
+            existing->generation = m_generation;
+            continue;
+        }
+        m_entries.insert(transport.trackId, {transport.streamUrl, transport.expiryMs, m_generation});
+    }
+
+    for(auto entry = m_entries.begin(); entry != m_entries.end();) {
+        if(entry->expiryMs <= nowMs || (m_generation > 1 && entry->generation + 1 < m_generation)) {
+            entry = m_entries.erase(entry);
+        }
+        else {
+            ++entry;
+        }
     }
 }
 
-std::optional<BandcampResolvedTrack> BandcampResolvedTrackLookup::find(qint64 id) const
+std::optional<QString> BandcampTransportHandoff::find(qint64 trackId, qint64 nowMs, qint64 refreshWindowMs) const
 {
-    const auto track = m_tracks.constFind(id);
-    if(track == m_tracks.cend()) {
+    const auto entry = m_entries.constFind(trackId);
+    if(entry == m_entries.cend()
+       || bandcampRefreshNeeded({BandcampExpiryState::Valid, entry->expiryMs}, nowMs, refreshWindowMs)) {
         return std::nullopt;
     }
-    return BandcampResolvedTrack{**track, m_album ? std::optional{*m_album} : std::nullopt};
+    return entry->streamUrl;
+}
+
+void BandcampTransportHandoff::clear()
+{
+    m_entries.clear();
+    m_generation = 0;
 }
 
 Fooyin::Track makeFooyinTrack(const BandcampResolvedTrack& resolved,
@@ -150,14 +208,27 @@ void applyBandcampStreamProperties(Fooyin::Track& track, const BandcampStreamPro
     }
 }
 
-void setBandcampTransport(Fooyin::Track& track, const BandcampTrack& source)
+namespace {
+void setBandcampTransportProperties(Fooyin::Track& track, const QString& sourceUrl, const QString& streamUrl,
+                                    std::optional<qint64> expiryMs)
 {
     track.setExtraProperty(StreamProviderProperty, u"bandcamp"_s);
-    track.setExtraProperty(BandcampSourceUrlProperty, source.sourceUrl);
-    track.setExtraProperty(BandcampStreamUrlProperty, source.streamUrl);
-    if(const auto expiry = bandcampStreamExpiryMs(source.streamUrl)) {
-        track.setExtraProperty(BandcampExpiresAtProperty, QString::number(*expiry));
+    track.setExtraProperty(BandcampSourceUrlProperty, sourceUrl);
+    track.setExtraProperty(BandcampStreamUrlProperty, streamUrl);
+    if(expiryMs) {
+        track.setExtraProperty(BandcampExpiresAtProperty, QString::number(*expiryMs));
     }
+}
+} // namespace
+
+void setBandcampTransport(Fooyin::Track& track, const BandcampTrack& source)
+{
+    setBandcampTransportProperties(track, source.sourceUrl, source.streamUrl, bandcampStreamExpiryMs(source.streamUrl));
+}
+
+void setBandcampTransport(Fooyin::Track& track, const BandcampResolvedTransport& transport)
+{
+    setBandcampTransportProperties(track, transport.sourceUrl, transport.streamUrl, transport.expiryMs);
 }
 
 std::optional<qint64> bandcampStreamExpiryMs(const QString& streamUrl)

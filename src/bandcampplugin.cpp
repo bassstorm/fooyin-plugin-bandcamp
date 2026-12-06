@@ -4,6 +4,7 @@
 #include "bandcampfooyintrack.h"
 #include "bandcampimportcontroller.h"
 #include "bandcamplogging.h"
+#include "bandcampprefetchcontroller.h"
 #include "bandcampprogressdialog.h"
 #include "bandcamprefreshcontroller.h"
 #include "bandcampsettings.h"
@@ -72,14 +73,25 @@ void openReleasePages(const QList<QUrl>& urls)
 
 void BandcampPlugin::initialise(const CorePluginContext& context)
 {
-    m_network        = context.networkAccess;
-    m_service        = new BandcampResolutionService(m_network.get(), this);
-    m_remoteIo       = new Fooyin::RemoteIoService(context.networkAccess, context.settingsManager, this);
-    m_streamProbe    = new BandcampStreamProbe(context.audioLoader, m_remoteIo, this);
-    m_libraryGateway = new BandcampLibraryGateway{fooyinLibraryApi(context.library, context.playlistHandler), this};
-    m_playbackBridge = std::make_shared<BandcampPlaybackBridge>(
+    m_network          = context.networkAccess;
+    m_service          = new BandcampResolutionService(m_network.get(), this);
+    m_remoteIo         = new Fooyin::RemoteIoService(context.networkAccess, context.settingsManager, this);
+    m_streamProbe      = new BandcampStreamProbe(context.audioLoader, m_remoteIo, this);
+    m_libraryGateway   = new BandcampLibraryGateway{fooyinLibraryApi(context.library, context.playlistHandler), this};
+    m_transportHandoff = std::make_shared<BandcampTransportHandoff>();
+    m_playbackBridge   = std::make_shared<BandcampPlaybackBridge>(
         m_service, context.audioLoader, m_remoteIo, context.settingsManager,
-        fooyinLibraryApi(context.library, context.playlistHandler), m_libraryGateway, this);
+        fooyinLibraryApi(context.library, context.playlistHandler), m_libraryGateway, this, m_transportHandoff);
+    m_prefetchController = new BandcampPrefetchController{m_service,
+                                                          m_libraryGateway,
+                                                          m_transportHandoff,
+                                                          context.playerController,
+                                                          []() {
+                                                              FySettings settings;
+                                                              return loadBandcampSettings(settings);
+                                                          },
+                                                          [this]() { return operationRunning(); },
+                                                          this};
 }
 
 BandcampPlugin::~BandcampPlugin()
@@ -110,8 +122,17 @@ void BandcampPlugin::shutdown()
         }
     }
 
+    if(m_prefetchController) {
+        m_prefetchController->shutdown();
+        delete std::exchange(m_prefetchController, nullptr);
+    }
+
     if(m_playbackBridge) {
         m_playbackBridge->shutdown();
+    }
+
+    if(m_transportHandoff) {
+        m_transportHandoff->clear();
     }
 
     if(m_streamProbe) {

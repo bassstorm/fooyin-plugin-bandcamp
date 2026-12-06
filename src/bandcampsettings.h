@@ -12,6 +12,7 @@ constexpr auto AttemptTimeoutKey           = "Bandcamp/AttemptTimeoutMs";
 constexpr auto MaxAttemptsKey              = "Bandcamp/MaxAttempts";
 constexpr auto AttemptCooldownKey          = "Bandcamp/AttemptCooldownMs";
 constexpr auto ProbeStreamsOnImportKey     = "Bandcamp/ProbeStreamsOnImport";
+constexpr auto PrefetchUpcomingReleasesKey = "Bandcamp/PrefetchUpcomingReleases";
 
 constexpr int DefaultParallelism          = 2;
 constexpr int MinParallelism              = 1;
@@ -47,6 +48,7 @@ struct BandcampSettings
     int maxAttempts{DefaultAttemptsPerPage};
     int attemptCooldownMs{DefaultAttemptCooldownMs};
     bool probeStreamsOnImport{false};
+    bool prefetchUpcomingReleases{true};
 };
 
 struct OperationOptions
