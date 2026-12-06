@@ -28,6 +28,7 @@ class PlaylistInteractor;
 
 namespace Fooyin::Bandcamp {
 class BandcampImportController;
+class BandcampPrefetchController;
 class BandcampRefreshController;
 class BandcampStreamProbe;
 class BandcampPlugin : public QObject,
@@ -65,7 +66,9 @@ private:
     QPointer<Fooyin::RemoteIoService> m_remoteIo;
     BandcampStreamProbe* m_streamProbe{nullptr};
     BandcampLibraryGateway* m_libraryGateway{nullptr};
+    std::shared_ptr<BandcampTransportHandoff> m_transportHandoff;
     std::shared_ptr<BandcampPlaybackBridge> m_playbackBridge;
+    BandcampPrefetchController* m_prefetchController{nullptr};
     QPointer<Fooyin::CurrentPlaylistController> m_playlistSelection;
     QPointer<Fooyin::PlaylistInteractor> m_playlistInteractor;
     QList<QPointer<QDialog>> m_dialogs;

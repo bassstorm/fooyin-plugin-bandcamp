@@ -22,6 +22,7 @@ BandcampSettingsDialog::BandcampSettingsDialog(QWidget* parent)
     , m_discographyOrder{new QComboBox(this)}
     , m_refreshWindow{new QSpinBox(this)}
     , m_probeStreams{new QCheckBox(tr("Probe stream properties during import"), this)}
+    , m_prefetchUpcoming{new QCheckBox(tr("Pre-refresh upcoming releases during playback"), this)}
 {
     setWindowTitle(tr("Bandcamp Settings"));
 
@@ -71,6 +72,8 @@ BandcampSettingsDialog::BandcampSettingsDialog(QWidget* parent)
     auto* note = new QLabel(tr("Changes apply to the next submission."), this);
     m_probeStreams->setToolTip(tr("Read stream headers with Fooyin decoders to discover codec and audio properties. "
                                   "Probe failures do not prevent import."));
+    m_prefetchUpcoming->setToolTip(
+        tr("Refresh the release for Fooyin's announced upcoming track in the background during playback."));
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     QObject::connect(buttons, &QDialogButtonBox::accepted, this, &BandcampSettingsDialog::accept);
@@ -85,9 +88,10 @@ BandcampSettingsDialog::BandcampSettingsDialog(QWidget* parent)
     layout->addWidget(refreshLabel, 2, 0);
     layout->addWidget(m_refreshWindow, 2, 1);
     layout->addWidget(m_probeStreams, 3, 0, 1, 2);
-    layout->addWidget(resilienceGroup, 4, 0, 1, 2);
-    layout->addWidget(note, 5, 0, 1, 2);
-    layout->addWidget(buttons, 6, 0, 1, 2);
+    layout->addWidget(m_prefetchUpcoming, 4, 0, 1, 2);
+    layout->addWidget(resilienceGroup, 5, 0, 1, 2);
+    layout->addWidget(note, 6, 0, 1, 2);
+    layout->addWidget(buttons, 7, 0, 1, 2);
 
     const BandcampSettings current = loadBandcampSettings(m_settings);
     m_parallelism->setValue(current.parallelism);
@@ -97,6 +101,7 @@ BandcampSettingsDialog::BandcampSettingsDialog(QWidget* parent)
     m_discographyOrder->setCurrentIndex(static_cast<int>(current.discographyOrder));
     m_refreshWindow->setValue(current.prePlaybackRefreshWindowMinutes);
     m_probeStreams->setChecked(current.probeStreamsOnImport);
+    m_prefetchUpcoming->setChecked(current.prefetchUpcomingReleases);
 }
 
 void BandcampSettingsDialog::accept()
@@ -109,6 +114,7 @@ void BandcampSettingsDialog::accept()
     values.discographyOrder                = static_cast<BandcampDiscographyOrder>(m_discographyOrder->currentIndex());
     values.prePlaybackRefreshWindowMinutes = m_refreshWindow->value();
     values.probeStreamsOnImport            = m_probeStreams->isChecked();
+    values.prefetchUpcomingReleases        = m_prefetchUpcoming->isChecked();
     saveBandcampSettings(m_settings, values);
 
     QDialog::accept();

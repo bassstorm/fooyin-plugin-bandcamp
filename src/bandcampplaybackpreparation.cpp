@@ -5,18 +5,21 @@
 
 #include <QDateTime>
 
+#include <algorithm>
 #include <utility>
 
 namespace Fooyin::Bandcamp {
 BandcampPlaybackPreparation::BandcampPlaybackPreparation(BandcampResolutionService* service, Fooyin::Track track,
                                                          OperationOptions options, FooyinLibraryApi libraryApi,
-                                                         QObject* parent, BandcampLibraryGateway* sharedGateway)
+                                                         QObject* parent, BandcampLibraryGateway* sharedGateway,
+                                                         std::shared_ptr<BandcampTransportHandoff> transportHandoff)
     : QObject{parent}
     , m_service{service}
     , m_track{std::move(track)}
     , m_options{options}
     , m_libraryApi{std::move(libraryApi)}
     , m_gateway{sharedGateway}
+    , m_transportHandoff{std::move(transportHandoff)}
     , m_ownsGateway{!sharedGateway}
 {
     if(service) {
@@ -90,6 +93,20 @@ void BandcampPlaybackPreparation::start(qint64 nowMs)
         }
         return;
     }
+    if(m_transportHandoff) {
+        const auto handedOff = m_transportHandoff->find(m_trackId, nowMs, m_options.prePlaybackRefreshWindowMs);
+        if(handedOff) {
+            qCDebug(BANDCAMP_TRACE_TRACKS).noquote() << formatTraceEvent(CorrelationContext{.trackId = m_trackId},
+                                                                         QStringLiteral("playback_handoff_hit"), {});
+            m_sourceFinished = true;
+            m_outcomeSent    = true;
+            emit prepared(*handedOff);
+            if(guard) {
+                finishIfReady();
+            }
+            return;
+        }
+    }
     if(!m_service) {
         m_sourceFinished = true;
         fail(QStringLiteral("The release service is unavailable."));
@@ -128,20 +145,24 @@ void BandcampPlaybackPreparation::acceptScope(const BandcampScopeResult& result)
         return;
     }
 
-    const BandcampResolvedTrackLookup tracks{success->value};
-    auto selected = tracks.find(m_trackId);
-    if(!selected) {
+    const qint64 nowMs                                 = QDateTime::currentMSecsSinceEpoch();
+    const BandcampProjectedReleaseTransports projected = projectReleaseTransports(success->value, nowMs);
+    if(!projected.listedTrackIds.contains(m_trackId)) {
         fail(QStringLiteral("The release no longer lists the selected track."));
         return;
     }
-    const auto expiry = bandcampStreamExpiryMs(selected->track.streamUrl);
-    if(!expiry || *expiry <= QDateTime::currentMSecsSinceEpoch()) {
+    const auto* selected = projected.find(m_trackId);
+    if(!selected) {
         fail(QStringLiteral("The refreshed stream has no usable future expiry."));
         return;
     }
 
+    if(m_transportHandoff) {
+        m_transportHandoff->publish(projected.transports, nowMs);
+    }
+
     m_outcomeSent = true;
-    emit prepared(selected->track.streamUrl);
+    emit prepared(selected->streamUrl);
     if(!guard || m_cancelled || m_finished) {
         return;
     }
@@ -157,9 +178,9 @@ void BandcampPlaybackPreparation::acceptScope(const BandcampScopeResult& result)
     if(!m_gateway) {
         m_gateway = new BandcampLibraryGateway{std::move(m_libraryApi), this};
     }
-    const CorrelationContext context{.albumId = selected->album ? selected->album->id : 0, .trackId = m_trackId};
+    const CorrelationContext context{.albumId = projected.albumId, .trackId = m_trackId};
     m_gatewayRequest
-        = m_gateway->refreshTransport(std::move(*selected), this, context, [this](FooyinTrackCommitOutcome) {
+        = m_gateway->refreshReleaseTransport(projected.transports, this, context, [this](FooyinTrackCommitOutcome) {
               m_gatewayRequest = 0;
               m_writePending   = false;
               finishIfReady();

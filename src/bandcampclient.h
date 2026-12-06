@@ -59,11 +59,14 @@ private:
         QPointer<QNetworkReply> reply;
         QUrl initialUrl;
         QUrl currentUrl;
+        QUrl finalUrl;
         CorrelationContext context;
         Callback callback;
         QByteArray body;
         quint64 replyGeneration{0};
         int redirects{0};
+        int lastStatus{0};
+        qsizetype lastBytes{0};
         bool cancelled{false};
         bool tooLarge{false};
         QElapsedTimer timer;

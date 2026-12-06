@@ -9,7 +9,8 @@ Stream music from Bandcamp in [Fooyin](https://www.fooyin.org/).
   configurable discography ordering.
 - **Direct streaming & link refresh**: Stream tracks directly in Fooyin.
   Expiring stream links are refreshed automatically before playback, or on
-  demand from the track context menu.
+  demand from the track context menu. Upcoming releases are also refreshed in
+  the background during playback so they start quickly.
 - **Open on Bandcamp**: Open the release pages of selected tracks in your
   browser. Buying on Bandcamp is one of the best ways to support artists.
 - **Metadata cleanup & refinement**: Automatically cleans up noisy Bandcamp

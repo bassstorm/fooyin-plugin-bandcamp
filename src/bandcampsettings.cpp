@@ -64,7 +64,8 @@ BandcampSettings loadBandcampSettings(const QSettings& settings)
         = readClamped(settings, MaxAttemptsKey, DefaultAttemptsPerPage, MinAttemptsPerPage, MaxAttemptsPerPage);
     values.attemptCooldownMs = readClamped(settings, AttemptCooldownKey, DefaultAttemptCooldownMs, MinAttemptCooldownMs,
                                            MaxAttemptCooldownMs);
-    values.probeStreamsOnImport = readBool(settings, ProbeStreamsOnImportKey, false);
+    values.probeStreamsOnImport     = readBool(settings, ProbeStreamsOnImportKey, false);
+    values.prefetchUpcomingReleases = readBool(settings, PrefetchUpcomingReleasesKey, true);
     return values;
 }
 
@@ -77,6 +78,7 @@ void saveBandcampSettings(QSettings& settings, const BandcampSettings& values)
     settings.setValue(MaxAttemptsKey, values.maxAttempts);
     settings.setValue(AttemptCooldownKey, values.attemptCooldownMs);
     settings.setValue(ProbeStreamsOnImportKey, values.probeStreamsOnImport);
+    settings.setValue(PrefetchUpcomingReleasesKey, values.prefetchUpcomingReleases);
 }
 
 qint64 refreshWindowMilliseconds(int minutes)

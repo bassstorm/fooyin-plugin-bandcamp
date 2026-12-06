@@ -27,5 +27,6 @@ private:
     QComboBox* m_discographyOrder;
     QSpinBox* m_refreshWindow;
     QCheckBox* m_probeStreams;
+    QCheckBox* m_prefetchUpcoming;
 };
 } // namespace Fooyin::Bandcamp

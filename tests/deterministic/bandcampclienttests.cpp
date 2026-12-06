@@ -446,7 +446,10 @@ private slots:
         QVERIFY(started.first().contains(u"url=https://artist.bandcamp.com/album/record"_s));
         QVERIFY(completed.first().startsWith(u"album=7 fetch_completed "_s));
         QVERIFY(completed.first().contains(u"url=https://artist.bandcamp.com/album/record "_s));
+        QVERIFY(completed.first().contains(u"outcome=ok"_s));
         QVERIFY(completed.first().contains(u"status=200"_s));
+        QVERIFY(completed.first().contains(u"bytes=2"_s));
+        QVERIFY(completed.first().contains(u"elapsedMs="_s));
         QVERIFY(!completed.first().contains(u"SECRET"_s));
         QVERIFY(!completed.first().contains(u"fragment"_s));
         QVERIFY(!completed.first().contains(u'\n'));
@@ -454,6 +457,81 @@ private slots:
         for(const CapturedLog& log : capturedLogs()) {
             QVERIFY(!log.message.contains(u"SECRET"_s));
         }
+    }
+
+    void redirectedFetchTraceCompletesOnce()
+    {
+        LogCapture capture(u"fy.trace.bandcamp.fetch.debug=true"_s);
+        FakeNetworkManager network;
+        network.setResponder([](const QNetworkRequest& request) {
+            if(request.url().path() == u"/album/record"_s) {
+                return FakeResponse{.status = 302, .redirectTarget = QUrl{u"/album/moved"_s}};
+            }
+            return FakeResponse{.status = 200, .body = "redirected"};
+        });
+        BandcampClient client{&network};
+
+        const Fetched fetched = fetchAndWait(client, AlbumUrl, {.albumId = 11});
+        QVERIFY(fetched.response.has_value());
+        QVERIFY(std::holds_alternative<ResolutionSuccess<BandcampFetchResponse>>(*fetched.response));
+        QCOMPARE(network.requested.size(), qsizetype{2});
+        const QStringList started   = traceLines(u"fetch_started"_s);
+        const QStringList completed = traceLines(u"fetch_completed"_s);
+        QCOMPARE(started.size(), 1);
+        QCOMPARE(completed.size(), 1);
+        QVERIFY(completed.first().contains(u"url=https://artist.bandcamp.com/album/moved"_s));
+        QVERIFY(completed.first().contains(u"outcome=ok"_s));
+        QVERIFY(completed.first().contains(u"status=200"_s));
+        QVERIFY(completed.first().contains(u"elapsedMs="_s));
+        for(const CapturedLog& log : capturedLogs()) {
+            QVERIFY(!log.message.contains(u"SECRET"_s));
+            QVERIFY(!log.message.contains(u"fragment"_s));
+        }
+    }
+
+    void rejectedRedirectTraceCompletesOnce()
+    {
+        LogCapture capture(u"fy.trace.bandcamp.fetch.debug=true"_s);
+        FakeNetworkManager network;
+        network.setResponder([](const QNetworkRequest&) {
+            return FakeResponse{.status = 302, .redirectTarget = QUrl{u"http://artist.bandcamp.com/plain"_s}};
+        });
+        BandcampClient client{&network};
+
+        const Fetched fetched = fetchAndWait(client, AlbumUrl);
+        QVERIFY(fetched.response.has_value());
+        QVERIFY(std::holds_alternative<BandcampFetchFailure>(*fetched.response));
+        const QStringList started   = traceLines(u"fetch_started"_s);
+        const QStringList completed = traceLines(u"fetch_completed"_s);
+        QCOMPARE(started.size(), 1);
+        QCOMPARE(completed.size(), 1);
+        QVERIFY(completed.first().contains(u"outcome=failed"_s));
+        QVERIFY(completed.first().contains(u"status=302"_s));
+        QVERIFY(completed.first().contains(u"elapsedMs="_s));
+    }
+
+    void byteLimitTraceCompletesOnce()
+    {
+        LogCapture capture(u"fy.trace.bandcamp.fetch.debug=true"_s);
+        FakeNetworkManager network;
+        network.setResponder([](const QNetworkRequest&) {
+            return FakeResponse{.status = 200, .body = QByteArray(MaxPageBytes + 1, 'x')};
+        });
+        BandcampClient client{&network};
+
+        const Fetched fetched = fetchAndWait(client, AlbumUrl);
+        QVERIFY(fetched.response.has_value());
+        const auto* failure = std::get_if<BandcampFetchFailure>(&*fetched.response);
+        QVERIFY(failure);
+        QCOMPARE(failure->error.code, ResolutionErrorCode::PageTooLarge);
+        const QStringList started   = traceLines(u"fetch_started"_s);
+        const QStringList completed = traceLines(u"fetch_completed"_s);
+        QCOMPARE(started.size(), 1);
+        QCOMPARE(completed.size(), 1);
+        QVERIFY(completed.first().contains(u"outcome=failed"_s));
+        QVERIFY(completed.first().contains(u"status=200"_s));
+        QVERIFY(completed.first().contains(u"bytes=20971521"_s));
+        QVERIFY(completed.first().contains(u"elapsedMs="_s));
     }
 
     void resourceOnlyFetchLogsUrlOnce()
@@ -484,14 +562,37 @@ private slots:
         LogCapture capture(u"fy.trace.bandcamp.*.debug=true"_s);
 
         FakeNetworkManager network;
+        network.setResponder(
+            [](const QNetworkRequest&) { return FakeResponse{.holdDelivery = true, .holdAfterAbort = true}; });
         BandcampClient client{&network};
+        bool cancelled = false;
 
         CorrelationContext context;
         context.albumId = 9;
-        const auto id   = client.fetch(AlbumUrl, [](BandcampFetchOutcome) { }, context);
+        const auto id   = client.fetch(
+            AlbumUrl,
+            [&cancelled](BandcampFetchOutcome outcome) {
+                cancelled = std::holds_alternative<ResolutionCancelled>(outcome);
+            },
+            context);
+        QTRY_COMPARE(network.liveReplyCount(), qsizetype{1});
+        QCOMPARE(traceLines(u"fetch_started"_s).size(), 1);
         client.cancel(id);
-
+        QCoreApplication::processEvents();
         QCOMPARE(traceLines(u"fetch_completed"_s).size(), 0);
+        network.finishAbortedReplies();
+        QTRY_VERIFY(cancelled);
+
+        const QStringList completed = traceLines(u"fetch_completed"_s);
+        QCOMPARE(completed.size(), 1);
+        QVERIFY(completed.first().contains(u"outcome=cancelled"_s));
+        QVERIFY(completed.first().contains(u"elapsedMs="_s));
+        for(const CapturedLog& log : capturedLogs()) {
+            QVERIFY(log.type != QtWarningMsg);
+            QVERIFY(log.type != QtCriticalMsg);
+            QVERIFY(log.type != QtFatalMsg);
+            QVERIFY(!log.message.contains(u"SECRET"_s));
+        }
     }
 };
 

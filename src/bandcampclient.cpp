@@ -119,11 +119,21 @@ BandcampClient::RequestId BandcampClient::fetch(const QUrl& url, Callback callba
     PendingRequest pending;
     pending.initialUrl = url;
     pending.currentUrl = url;
+    pending.finalUrl   = url;
     pending.context    = context;
     pending.callback   = std::move(callback);
     pending.timer.start();
     m_pending.insert(id, std::move(pending));
 
+    if(BANDCAMP_TRACE_FETCH().isDebugEnabled()) {
+        const bool urlInPrefix = context.albumId <= 0 && context.trackId <= 0 && context.resourceUrl.isValid()
+                              && cleanUrlForLog(context.resourceUrl) == cleanUrlForLog(url);
+        QList<DiagnosticField> fields;
+        if(!urlInPrefix) {
+            fields.append(DiagnosticField::url(QStringLiteral("url"), url));
+        }
+        qCDebug(BANDCAMP_TRACE_FETCH).noquote() << formatTraceEvent(context, QStringLiteral("fetch_started"), fields);
+    }
     startHop(id, url);
     return id;
 }
@@ -134,6 +144,10 @@ void BandcampClient::startHop(RequestId id, const QUrl& url)
     if(it == m_pending.end()) {
         return;
     }
+    it->currentUrl = url;
+    it->finalUrl   = url;
+    it->lastStatus = 0;
+    it->lastBytes  = 0;
     if(!m_network) {
         settle(id, BandcampFetchFailure{clientError(ResolutionErrorCode::FetchFailed, url, QStringLiteral("request"),
                                                     QStringLiteral("network manager is unavailable"))});
@@ -148,15 +162,6 @@ void BandcampClient::startHop(RequestId id, const QUrl& url)
     request.setTransferTimeout(ClientTransferTimeoutMs);
 
     try {
-        const bool urlInPrefix = it->context.albumId <= 0 && it->context.trackId <= 0
-                              && it->context.resourceUrl.isValid()
-                              && cleanUrlForLog(it->context.resourceUrl) == cleanUrlForLog(url);
-        QList<DiagnosticField> startFields;
-        if(!urlInPrefix) {
-            startFields.append(DiagnosticField::url(QStringLiteral("url"), url));
-        }
-        qCDebug(BANDCAMP_TRACE_FETCH).noquote()
-            << formatTraceEvent(it->context, QStringLiteral("fetch_started"), startFields);
         QNetworkReply* reply = m_network->get(request);
         if(!reply) {
             settle(id,
@@ -199,7 +204,8 @@ void BandcampClient::drainReply(RequestId id, quint64 generation)
             break;
         }
         if(chunk.size() > remaining) {
-            it->tooLarge = true;
+            it->tooLarge  = true;
+            it->lastBytes = it->body.size() + chunk.size();
             it->body.clear();
             reply->abort();
             return;
@@ -222,8 +228,14 @@ void BandcampClient::onFinished(RequestId id, quint64 generation)
 
     QNetworkReply* reply    = it->reply;
     const QUrl effectiveUrl = reply->url();
-    const bool tooLarge     = it->tooLarge;
-    const bool cancelled    = it->cancelled;
+    const int status        = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    it->finalUrl            = effectiveUrl;
+    it->lastStatus          = status;
+    if(!it->tooLarge) {
+        it->lastBytes = it->body.size();
+    }
+    const bool tooLarge  = it->tooLarge;
+    const bool cancelled = it->cancelled;
     if(cancelled || tooLarge) {
         it->reply = nullptr;
         it->body.clear();
@@ -240,11 +252,13 @@ void BandcampClient::onFinished(RequestId id, quint64 generation)
         return;
     }
 
-    const int status          = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QUrl redirectTarget = reply->attribute(QNetworkRequest::RedirectionTargetAttribute).toUrl();
     if(status >= 300 && status < 400 && redirectTarget.isValid()) {
         const QUrl target = effectiveUrl.resolved(redirectTarget);
         if(it->redirects >= MaxRedirects || !isSafeRedirect(it->currentUrl, target)) {
+            it->finalUrl = target;
+            it->reply    = nullptr;
+            disconnect(reply, nullptr, this, nullptr);
             reply->deleteLater();
             settle(id, BandcampFetchFailure{clientError(ResolutionErrorCode::UnsupportedRequest, target,
                                                         QStringLiteral("redirect"),
@@ -263,8 +277,6 @@ void BandcampClient::onFinished(RequestId id, quint64 generation)
     const QNetworkReply::NetworkError networkError = reply->error();
     const QUrl initialUrl                          = it->initialUrl;
     QByteArray body                                = std::move(it->body);
-    const CorrelationContext context               = it->context;
-    const qint64 elapsed                           = it->timer.elapsed();
     it->reply                                      = nullptr;
     disconnect(reply, nullptr, this, nullptr);
     reply->deleteLater();
@@ -275,18 +287,6 @@ void BandcampClient::onFinished(RequestId id, quint64 generation)
                                                     QStringLiteral("unsafe effective response URL"))});
         return;
     }
-    // The correlation prefix already prints `url=` when no entity ID is known, so repeat it only when it differs.
-    const bool urlInPrefix = context.albumId <= 0 && context.trackId <= 0 && context.resourceUrl.isValid()
-                          && cleanUrlForLog(context.resourceUrl) == cleanUrlForLog(effectiveUrl);
-    QList<DiagnosticField> fetchFields;
-    if(!urlInPrefix) {
-        fetchFields.append(DiagnosticField::url(QStringLiteral("url"), effectiveUrl));
-    }
-    fetchFields.append({DiagnosticField::number(QStringLiteral("status"), status),
-                        DiagnosticField::number(QStringLiteral("bytes"), body.size()),
-                        DiagnosticField::number(QStringLiteral("elapsedMs"), elapsed)});
-    qCDebug(BANDCAMP_TRACE_FETCH).noquote()
-        << formatTraceEvent(context, QStringLiteral("fetch_completed"), fetchFields);
     if(status == 0) {
         settle(id, BandcampFetchFailure{clientError(ResolutionErrorCode::FetchFailed, effectiveUrl,
                                                     QStringLiteral("httpStatus"),
@@ -320,6 +320,7 @@ void BandcampClient::onReplyDestroyed(RequestId id, quint64 generation)
     }
     const bool cancelled = it->cancelled;
     const QUrl url       = it->currentUrl;
+    it->finalUrl         = url;
     it->reply            = nullptr;
     settle(id, cancelled ? BandcampFetchOutcome{ResolutionCancelled{}}
                          : BandcampFetchOutcome{BandcampFetchFailure{
@@ -338,6 +339,28 @@ void BandcampClient::settle(RequestId id, BandcampFetchOutcome outcome)
     if(pending.reply) {
         disconnect(pending.reply, nullptr, this, nullptr);
         pending.reply->deleteLater();
+    }
+    if(BANDCAMP_TRACE_FETCH().isDebugEnabled()) {
+        const bool urlInPrefix = pending.context.albumId <= 0 && pending.context.trackId <= 0
+                              && pending.context.resourceUrl.isValid()
+                              && cleanUrlForLog(pending.context.resourceUrl) == cleanUrlForLog(pending.finalUrl);
+        QList<DiagnosticField> fields;
+        if(!urlInPrefix) {
+            fields.append(DiagnosticField::url(QStringLiteral("url"), pending.finalUrl));
+        }
+        const QString outcomeName = std::holds_alternative<ResolutionCancelled>(outcome)  ? QStringLiteral("cancelled")
+                                  : std::holds_alternative<BandcampFetchFailure>(outcome) ? QStringLiteral("failed")
+                                                                                          : QStringLiteral("ok");
+        fields.append(DiagnosticField::text(QStringLiteral("outcome"), outcomeName));
+        if(pending.lastStatus > 0) {
+            fields.append(DiagnosticField::number(QStringLiteral("status"), pending.lastStatus));
+        }
+        if(pending.lastStatus > 0 || pending.lastBytes > 0) {
+            fields.append(DiagnosticField::number(QStringLiteral("bytes"), pending.lastBytes));
+        }
+        fields.append(DiagnosticField::number(QStringLiteral("elapsedMs"), pending.timer.elapsed()));
+        qCDebug(BANDCAMP_TRACE_FETCH).noquote()
+            << formatTraceEvent(pending.context, QStringLiteral("fetch_completed"), fields);
     }
     Callback callback = std::move(pending.callback);
     const QPointer<BandcampClient> guard{this};

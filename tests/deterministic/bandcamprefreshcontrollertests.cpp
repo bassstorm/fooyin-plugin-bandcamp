@@ -137,9 +137,11 @@ private slots:
     void selectionAndOptionsSnapshot();
     void transportWriteMatchesSelectedTrackWhenPersistenceFails();
     void groupedAlbumAndStandalonePreserveResidents();
+    void selectedTrackRefreshWritesStaleSiblingsInOneBatch();
+    void selectedTrackAlreadyFresherIsUnchangedWithoutWrite();
     void atomicReleaseFailureAndMissingId();
     void persistedBoundaryFailuresAndUntrustedExpiry();
-    void queuedWriteReadsCurrentResidentAndFailsMissing();
+    void queuedWriteReadsCurrentResidentAndSkipsMissing();
     void failedWriteIsNotUpdated();
     void cancellationDuringWriteCountsAcceptedAndDoesNotFinishEarly();
     void cancellationBeforeWriting();
@@ -266,25 +268,68 @@ void RefreshTests::groupedAlbumAndStandalonePreserveResidents()
     QCOMPARE(result.summary.updated, 3);
     QCOMPARE(result.summary.failed, 0);
     QCOMPARE(network.requested.size(), 2);
-    QCOMPARE(host.writes.size(), std::size_t{3});
+    QCOMPARE(host.writes.size(), std::size_t{2});
+    QCOMPARE(host.writes.front().size(), std::size_t{2});
+    QCOMPARE(host.writes.back().size(), std::size_t{1});
     for(const auto& targets : host.writes) {
-        QCOMPARE(targets.size(), std::size_t{1});
-        const auto& target   = targets.front();
-        const auto& previous = host.library.at(static_cast<std::size_t>(target.id() - 7));
-        QCOMPARE(target.title(), previous.title());
-        QCOMPARE(target.artists(), previous.artists());
-        QCOMPARE(target.album(), previous.album());
-        QCOMPARE(target.extraTag(u"MOOD"_s), previous.extraTag(u"MOOD"_s));
-        QCOMPARE(target.extraTag(u"COVERART"_s), previous.extraTag(u"COVERART"_s));
-        QCOMPARE(target.playCount(), previous.playCount());
-        QCOMPARE(target.rating(), previous.rating());
-        QCOMPARE(target.isLoved(), previous.isLoved());
-        QCOMPARE(target.hash(), previous.hash());
-        QCOMPARE(target.filepath(), previous.filepath());
-        QCOMPARE(target.libraryId(), previous.libraryId());
-        QCOMPARE(target.extraProperties().value(u"_USER_PROPERTY"_s), u"User property"_s);
+        for(const auto& target : targets) {
+            const auto& previous = host.library.at(static_cast<std::size_t>(target.id() - 7));
+            QCOMPARE(target.title(), previous.title());
+            QCOMPARE(target.artists(), previous.artists());
+            QCOMPARE(target.album(), previous.album());
+            QCOMPARE(target.extraTag(u"MOOD"_s), previous.extraTag(u"MOOD"_s));
+            QCOMPARE(target.extraTag(u"COVERART"_s), previous.extraTag(u"COVERART"_s));
+            QCOMPARE(target.playCount(), previous.playCount());
+            QCOMPARE(target.rating(), previous.rating());
+            QCOMPARE(target.isLoved(), previous.isLoved());
+            QCOMPARE(target.hash(), previous.hash());
+            QCOMPARE(target.filepath(), previous.filepath());
+            QCOMPARE(target.libraryId(), previous.libraryId());
+            QCOMPARE(target.extraProperties().value(u"_USER_PROPERTY"_s), u"User property"_s);
+            QCOMPARE(target.extraProperties().value(BandcampStreamUrlProperty), stream(now + 7'200'000));
+        }
+    }
+}
+
+void RefreshTests::selectedTrackRefreshWritesStaleSiblingsInOneBatch()
+{
+    FakeNetworkManager network;
+    BandcampResolutionService service{&network};
+    LibraryBoundary host;
+    const auto now = (QDateTime::currentMSecsSinceEpoch() / 1000) * 1000;
+    host.library   = {resident(7, AlbumUrl, now - 1000), resident(8, AlbumUrl, now - 1000)};
+    network.setResponder([now](const auto&) { return FakeResponse{.body = album(now + 7'200'000)}; });
+    BandcampRefreshController operation{&service, {host.library.front()}, {}, host.api};
+    Capture result{operation};
+    operation.start(now);
+    QTRY_COMPARE_WITH_TIMEOUT(result.finishes, 1, 3000);
+    QCOMPARE(result.outcomes.size(), 1);
+    QCOMPARE(result.summary.updated, 1);
+    QCOMPARE(result.summary.unchanged, 0);
+    QCOMPARE(host.writes.size(), std::size_t{1});
+    QCOMPARE(host.writes.front().size(), std::size_t{2});
+    for(const auto& target : host.writes.front()) {
         QCOMPARE(target.extraProperties().value(BandcampStreamUrlProperty), stream(now + 7'200'000));
     }
+}
+
+void RefreshTests::selectedTrackAlreadyFresherIsUnchangedWithoutWrite()
+{
+    FakeNetworkManager network;
+    BandcampResolutionService service{&network};
+    LibraryBoundary host;
+    const auto now    = (QDateTime::currentMSecsSinceEpoch() / 1000) * 1000;
+    const auto stored = resident(7, AlbumUrl, now + 1'800'000);
+    host.library      = {stored};
+    network.setResponder([now](const auto&) { return FakeResponse{.body = album(now + 1'200'000)}; });
+    BandcampRefreshController operation{&service, {stored}, {}, host.api};
+    Capture result{operation};
+    operation.start(now);
+    QTRY_COMPARE_WITH_TIMEOUT(result.finishes, 1, 3000);
+    QCOMPARE(network.requested.size(), 1);
+    QCOMPARE(result.summary.unchanged, 1);
+    QCOMPARE(result.summary.updated, 0);
+    QVERIFY(host.writes.empty());
 }
 
 void RefreshTests::atomicReleaseFailureAndMissingId()
@@ -380,7 +425,7 @@ void RefreshTests::persistedBoundaryFailuresAndUntrustedExpiry()
              BandcampRefreshError::UnusableRefreshedExpiry);
 }
 
-void RefreshTests::queuedWriteReadsCurrentResidentAndFailsMissing()
+void RefreshTests::queuedWriteReadsCurrentResidentAndSkipsMissing()
 {
     LibraryBoundary host;
     const auto now = QDateTime::currentMSecsSinceEpoch();
@@ -389,8 +434,8 @@ void RefreshTests::queuedWriteReadsCurrentResidentAndFailsMissing()
     BandcampLibraryGateway gateway{host.api};
     QObject receiver;
     std::optional<FooyinTrackCommitOutcome> result;
-    BandcampTrack model{.id = 7, .title = u"Fresh"_s, .sourceUrl = AlbumUrl, .streamUrl = stream(now + 7'200'000)};
-    gateway.refreshTransport({model, std::nullopt}, &receiver, {}, [&result](auto value) { result = value; });
+    const BandcampResolvedTransport transport{7, AlbumUrl, stream(now + 7'200'000), now + 7'200'000};
+    gateway.refreshReleaseTransport({transport}, &receiver, {}, [&result](auto value) { result = value; });
     host.library.front().setTitle(u"Latest library edit"_s);
     QTRY_VERIFY_WITH_TIMEOUT(result.has_value(), 1000);
     QCOMPARE(host.writes.front().front().title(), u"Latest library edit"_s);
@@ -398,14 +443,16 @@ void RefreshTests::queuedWriteReadsCurrentResidentAndFailsMissing()
     host.playlist.front().setTitle(u"First playlist edit"_s);
     host.playlist.push_back(resident(7, AlbumUrl, now - 1000));
     result.reset();
-    gateway.refreshTransport({model, std::nullopt}, &receiver, {}, [&result](auto value) { result = value; });
+    gateway.refreshReleaseTransport({transport}, &receiver, {}, [&result](auto value) { result = value; });
     QTRY_VERIFY_WITH_TIMEOUT(result.has_value(), 1000);
     QCOMPARE(host.writes.back().front().title(), u"First playlist edit"_s);
     host.playlist.clear();
     result.reset();
-    gateway.refreshTransport({model, std::nullopt}, &receiver, {}, [&result](auto value) { result = value; });
+    gateway.refreshReleaseTransport({transport}, &receiver, {}, [&result](auto value) { result = value; });
     QTRY_VERIFY_WITH_TIMEOUT(result.has_value(), 1000);
-    QCOMPARE(std::get<FooyinTrackCommitFailure>(*result).code, FooyinTrackCommitErrorCode::MissingResident);
+    QVERIFY(std::holds_alternative<FooyinTrackCommitSuccess>(*result));
+    QCOMPARE(std::get<FooyinTrackCommitSuccess>(*result).updatedResidentCount, qsizetype{0});
+    QVERIFY(std::get<FooyinTrackCommitSuccess>(*result).tracks.empty());
     QCOMPARE(host.writes.size(), std::size_t{2});
 }
 
@@ -445,9 +492,9 @@ void RefreshTests::cancellationDuringWriteCountsAcceptedAndDoesNotFinishEarly()
         };
         operation.start(now);
         QTRY_COMPARE_WITH_TIMEOUT(result.finishes, 1, 3000);
-        QCOMPARE(result.summary.updated, scenario == 0 ? 1 : 0);
-        QCOMPARE(result.summary.failed, scenario == 1 ? 1 : 0);
-        QCOMPARE(result.summary.cancelled, scenario == 2 ? 2 : 1);
+        QCOMPARE(result.summary.updated, scenario == 0 ? 2 : 0);
+        QCOMPARE(result.summary.failed, scenario == 1 ? 2 : 0);
+        QCOMPARE(result.summary.cancelled, scenario == 2 ? 2 : 0);
         QCOMPARE(host.writes.size(), std::size_t{1});
         QCOMPARE(host.cancellations, 1);
 

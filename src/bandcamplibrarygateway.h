@@ -90,25 +90,43 @@ public:
     quint64 updateStreamProperties(qint64 trackId, BandcampStreamProperties properties, QObject* callbackContext,
                                    CorrelationContext correlation, Completion completion,
                                    int timeoutMs = LibraryWriteTimeoutMs);
-    quint64 refreshTransport(BandcampResolvedTrack incoming, QObject* callbackContext, CorrelationContext correlation,
-                             Completion completion, int timeoutMs = LibraryWriteTimeoutMs);
+    // Success `tracks` contains only the residents whose transport was written, in evaluation order. Missing,
+    // expired, older, and already-current entries are skipped silently. This differs from commitImport's
+    // occurrence-preserving result contract.
+    quint64 refreshReleaseTransport(QList<BandcampResolvedTransport> releaseTransports, QObject* callbackContext,
+                                    CorrelationContext correlation, Completion completion,
+                                    int timeoutMs = LibraryWriteTimeoutMs);
 
 private:
-    [[nodiscard]] quint64 enqueue(QList<BandcampImportTrack> incoming, int timeoutMs, QObject* callbackContext,
-                                  CorrelationContext correlation, Completion completion, bool refreshOnly,
+    enum class CommitMode : quint8
+    {
+        Import,
+        RefreshRelease,
+        StreamProperties,
+    };
+
+    [[nodiscard]] quint64 enqueue(QList<BandcampImportTrack> incoming,
+                                  QList<BandcampResolvedTransport> releaseTransports, int timeoutMs,
+                                  QObject* callbackContext, CorrelationContext correlation, Completion completion,
+                                  CommitMode mode,
                                   std::optional<StreamPropertiesUpdate> propertiesUpdate = std::nullopt);
     struct CommitRequest
     {
         quint64 token{0};
         QList<BandcampImportTrack> incoming;
+        QList<BandcampResolvedTransport> releaseTransports;
         int timeoutMs{0};
         QPointer<QObject> callbackContext;
         CorrelationContext correlation;
         Completion completion;
         QMetaObject::Connection receiverDestroyed;
-        bool refreshOnly{false};
-        bool reportCancellation{false};
+        CommitMode mode{CommitMode::Import};
         std::optional<StreamPropertiesUpdate> propertiesUpdate;
+
+        [[nodiscard]] bool reportsCancellation() const
+        {
+            return mode != CommitMode::Import;
+        }
     };
 
     struct ActiveCommit

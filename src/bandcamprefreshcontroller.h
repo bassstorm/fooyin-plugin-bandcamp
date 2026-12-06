@@ -69,6 +69,14 @@ signals:
     void finished(const Fooyin::Bandcamp::BandcampRefreshSummary& summary);
 
 private:
+    // One projected release write shared by every selected consumer that awaits it.
+    struct ReleaseWrite
+    {
+        QList<BandcampResolvedTransport> transports;
+        QList<qint64> consumers;
+        qint64 albumId{0};
+    };
+
     void acceptScope(const BandcampScopeResult& result);
     void pump();
     void settle(qint64 id, BandcampRefreshOutcome outcome, bool alreadyLogged = false);
@@ -87,13 +95,14 @@ private:
     bool m_ownsGateway{false};
     QHash<QString, QList<qint64>> m_consumers;
     QSet<qint64> m_unsettled;
-    QQueue<BandcampResolvedTrack> m_pendingWrites;
+    QQueue<ReleaseWrite> m_pendingWrites;
+    QList<qint64> m_writingConsumers;
     BandcampRefreshSummary m_summary;
+    qsizetype m_residentsUpdated{0};
     bool m_started{false};
     bool m_stopping{false};
     bool m_sourceFinished{false};
     bool m_withdrawalIssued{false};
-    qint64 m_writingTrackId{0};
     bool m_finished{false};
 };
 } // namespace Fooyin::Bandcamp
