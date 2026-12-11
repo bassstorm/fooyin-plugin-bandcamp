@@ -8,7 +8,7 @@
         "version": {
             "type": "string",
             "default": "latest",
-            "description": "Fooyin release version to install (for example v0.15.0). 'latest' resolves to the newest GitHub release."
+            "description": "Fooyin release version to install (e.g. vX.Y.Z). 'latest' resolves to the newest GitHub release."
         }
     }
 }
