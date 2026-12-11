@@ -5,8 +5,6 @@
 #include "bandcampstreamprobe.h"
 
 #include <QObject>
-#include <QSet>
-
 #include <functional>
 #include <optional>
 #include <utility>
@@ -41,6 +39,7 @@ struct ImportJob
     std::optional<FooyinTrackCommitFailure> commitFailure;
     std::optional<QString> admissionFailure;
     ImportJobStage stage{ImportJobStage::Queued};
+    qsizetype completedProbeItems{0};
 };
 
 class BandcampImportPipeline final : public QObject
@@ -49,8 +48,9 @@ class BandcampImportPipeline final : public QObject
 
 public:
     using ProbeCompletion  = std::function<void(QList<BandcampStreamProbeResult>)>;
+    using ProbeProgress    = std::function<void()>;
     using CommitCompletion = std::function<void(FooyinTrackCommitOutcome)>;
-    using ProbeHandler     = std::function<void(const ImportJob&, ProbeCompletion)>;
+    using ProbeHandler     = std::function<void(const ImportJob&, ProbeProgress, ProbeCompletion)>;
     using CommitHandler    = std::function<void(const ImportJob&, CommitCompletion)>;
     using InsertHandler    = std::function<bool(const ImportJob&)>;
     using CancelHandler    = std::function<void(const ImportJob&)>;
@@ -60,12 +60,12 @@ public:
     void setProbeHandler(ProbeHandler handler, CancelHandler cancelHandler = {});
     void setCommitHandler(CommitHandler handler, CancelHandler cancelHandler = {});
     void setInsertHandler(InsertHandler handler);
-    void setTotalWork(qsizetype totalWork);
     void enqueue(ImportJob job);
     void cancel();
 
     [[nodiscard]] bool isIdle() const;
     [[nodiscard]] bool hasActiveWork() const;
+    [[nodiscard]] bool hasPendingProbeWork() const;
     [[nodiscard]] qsizetype completedWork() const;
     [[nodiscard]] qsizetype totalWork() const;
 
@@ -78,16 +78,15 @@ private:
     ImportJob* findJob(quint64 id);
     const ImportJob* findJob(quint64 id) const;
     void pump();
+    void finishProbeItem(quint64 id);
     void finishProbe(quint64 id, QList<BandcampStreamProbeResult> results);
     void finishCommit(quint64 id, FooyinTrackCommitOutcome outcome);
     void finishJob(quint64 id, ImportJobStage stage);
-    void completeRelease(const ImportJob& job);
     void publishProgress();
     void pruneFinishedFront();
     void checkBecameIdle();
 
     QList<ImportJob> m_jobs;
-    QSet<QString> m_completedReleaseKeys;
     ProbeHandler m_probeHandler;
     CancelHandler m_cancelProbe;
     CommitHandler m_commitHandler;
@@ -95,8 +94,8 @@ private:
     InsertHandler m_insertHandler;
     quint64 m_nextJobId{1};
     quint64 m_insertingJobId{0};
-    qsizetype m_completedWork{0};
-    qsizetype m_totalWork{0};
+    qsizetype m_completedProbeItems{0};
+    qsizetype m_totalProbeItems{0};
     bool m_stopping{false};
     bool m_pumping{false};
     bool m_pumpAgain{false};

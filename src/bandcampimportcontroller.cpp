@@ -74,8 +74,10 @@ void BandcampImportController::configurePipeline()
 {
     if(m_probeStreams) {
         m_pipeline.setProbeHandler(
-            [this](const ImportJob& job, BandcampImportPipeline::ProbeCompletion completion) {
-                m_pendingProbeRetries.insert(job.id, PendingProbeRetry{job, std::move(completion)});
+            [this](const ImportJob& job, BandcampImportPipeline::ProbeProgress progress,
+                   BandcampImportPipeline::ProbeCompletion completion) {
+                m_pendingProbeRetries.insert(job.id,
+                                             PendingProbeRetry{job, std::move(progress), std::move(completion)});
                 submitProbe(job.id);
             },
             [this](const ImportJob& job) { cancelProbe(job.id); });
@@ -150,6 +152,7 @@ void BandcampImportController::submitProbe(quint64 jobId)
 
     const ImportJob job   = pending->job;
     const auto completion = pending->completion;
+    const auto progress   = pending->progress;
     if(!m_streamProbe) {
         QList<BandcampStreamProbeResult> results;
         results.reserve(job.tracks.size());
@@ -166,13 +169,19 @@ void BandcampImportController::submitProbe(quint64 jobId)
 
     const QPointer<BandcampImportController> guard{this};
     const BandcampStreamProbeSubmission submission = m_streamProbe->probe(
-        job.tracks, this, [guard, jobId, completion](QList<BandcampStreamProbeResult> results) mutable {
+        job.tracks, this,
+        [guard, jobId, completion](QList<BandcampStreamProbeResult> results) mutable {
             if(!guard) {
                 return;
             }
             guard->m_probeTokens.remove(jobId);
             guard->m_pendingProbeRetries.remove(jobId);
             completion(std::move(results));
+        },
+        [guard, progress]() {
+            if(guard) {
+                progress();
+            }
         });
     if(submission.token != 0) {
         m_pendingProbeRetries.remove(jobId);
@@ -260,11 +269,7 @@ void BandcampImportController::acceptProgress(const BandcampOperationProgress& p
     }
     m_progress  = progress;
     m_totalWork = progress.totalWork;
-    const QPointer<BandcampImportController> guard{this};
-    m_pipeline.setTotalWork(m_totalWork);
-    if(guard) {
-        publishImportProgress();
-    }
+    publishImportProgress();
 }
 
 void BandcampImportController::finishResolution(const BandcampOperationSummary& summary)
@@ -312,8 +317,8 @@ void BandcampImportController::enqueueScope(const BandcampScopeResult& scope)
 
 void BandcampImportController::onPipelineProgress(qsizetype completedWork, qsizetype totalWork)
 {
-    m_pipelineCompletedWork = completedWork;
-    m_totalWork             = totalWork;
+    m_probeCompletedWork = completedWork;
+    m_probeTotalWork     = totalWork;
     publishImportProgress();
 }
 
@@ -377,9 +382,10 @@ void BandcampImportController::publishImportProgress()
         progress.phase         = BandcampImportPhase::Resolving;
         progress.completedWork = m_progress.completedWork;
     }
-    else if(m_probeStreams && m_pipelineCompletedWork < m_totalWork) {
+    else if(!m_stopping && m_probeStreams && m_probeTotalWork > 0 && m_pipeline.hasPendingProbeWork()) {
         progress.phase         = BandcampImportPhase::Probing;
-        progress.completedWork = m_pipelineCompletedWork;
+        progress.completedWork = m_probeCompletedWork;
+        progress.totalWork     = m_probeTotalWork;
     }
     else {
         progress.phase         = BandcampImportPhase::Committing;

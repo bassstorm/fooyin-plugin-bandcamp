@@ -95,6 +95,7 @@ private:
     struct PendingProbeRetry
     {
         ImportJob job;
+        BandcampImportPipeline::ProbeProgress progress;
         BandcampImportPipeline::ProbeCompletion completion;
     };
 
@@ -131,7 +132,8 @@ private:
     BandcampImportPipeline m_pipeline;
     QQueue<BandcampScopeResult> m_pendingScopes;
     BandcampOperationProgress m_progress;
-    qsizetype m_pipelineCompletedWork{0};
+    qsizetype m_probeCompletedWork{0};
+    qsizetype m_probeTotalWork{0};
     qsizetype m_totalWork{0};
     qsizetype m_added{0};
     qsizetype m_failed{0};

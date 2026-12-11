@@ -38,7 +38,7 @@ private slots:
         progress.completedWork = 3;
         dialog.updateProgress(progress);
         QCOMPARE(progressBar->value(), 75);
-        QCOMPARE(status->text(), u"Importing releases… 3 of 4"_s);
+        QCOMPARE(status->text(), u"Probing tracks… 3 of 4"_s);
 
         progress.phase = BandcampImportPhase::Committing;
         dialog.updateProgress(progress);

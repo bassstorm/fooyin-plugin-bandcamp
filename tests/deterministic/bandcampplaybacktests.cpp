@@ -468,6 +468,7 @@ class PlaybackTests : public QObject
 private slots:
     void streamProbeExtractsDecodedProperties_data();
     void streamProbeExtractsDecodedProperties();
+    void streamProbeEmitsPerTrackProgress();
     void streamProbeUsesHostRemoteBuffer();
     void playbackUsesHostRemoteBuffer();
     void cancellationWhileWaitingForHostRemoteBuffer();
@@ -580,6 +581,72 @@ void PlaybackTests::streamProbeExtractsDecodedProperties()
     QCOMPARE(fixture.remoteState->readsWithoutCancellationToken.load(), 0);
     QVERIFY(!fixture.remoteState->nonBlockingEnabled.load(std::memory_order_acquire));
     QVERIFY(fixture.remoteState->reconnectEnabled.load(std::memory_order_acquire));
+}
+
+void PlaybackTests::streamProbeEmitsPerTrackProgress()
+{
+    PlaybackFixture fixture{1};
+    auto inner = std::make_shared<InnerState>();
+    fixture.audioLoader->addDecoder(
+        u"Fixture decoder"_s, [inner]() { return std::make_unique<FixtureRemoteDecoder>(inner); }, 10);
+
+    BandcampTrack first;
+    first.id                  = 4561;
+    first.title               = u"First probe target"_s;
+    first.artist              = u"Probe artist"_s;
+    first.sourceUrl           = AlbumUrl;
+    first.streamUrl           = playbackStream(QDateTime::currentMSecsSinceEpoch() + 60'000);
+    BandcampTrack second      = first;
+    second.id                 = 4562;
+    second.title              = u"Second probe target"_s;
+    BandcampTrack failedTrack = first;
+    failedTrack.id            = 4563;
+    failedTrack.title         = u"Failed probe target"_s;
+
+    BandcampStreamProbe probe{fixture.audioLoader, fixture.remoteIo.get()};
+    QObject callbackContext;
+    int progressCalls         = 0;
+    int progressCallsAtFinish = -1;
+    bool completed            = false;
+    QList<BandcampStreamProbeResult> results;
+    const auto submission = probe.probe(
+        {BandcampResolvedTrack{std::move(first), std::nullopt}, BandcampResolvedTrack{std::move(second), std::nullopt}},
+        &callbackContext,
+        [&](QList<BandcampStreamProbeResult> values) {
+            results               = std::move(values);
+            progressCallsAtFinish = progressCalls;
+            completed             = true;
+        },
+        [&progressCalls]() { ++progressCalls; });
+
+    QVERIFY(submission.token > 0);
+    QTRY_VERIFY_WITH_TIMEOUT(completed, 5000);
+    QCOMPARE(progressCallsAtFinish, 2);
+    QCOMPARE(progressCalls, 2);
+    QCOMPARE(results.size(), 2);
+    QVERIFY(std::all_of(results.cbegin(), results.cend(),
+                        [](const BandcampStreamProbeResult& result) { return !result.failure; }));
+
+    BandcampStreamProbe failedProbe{fixture.audioLoader, nullptr};
+    int failedProgressCalls         = 0;
+    int failedProgressCallsAtFinish = -1;
+    bool failedCompleted            = false;
+    QList<BandcampStreamProbeResult> failedResults;
+    const auto failedSubmission = failedProbe.probe(
+        {BandcampResolvedTrack{std::move(failedTrack), std::nullopt}}, &callbackContext,
+        [&](QList<BandcampStreamProbeResult> values) {
+            failedResults               = std::move(values);
+            failedProgressCallsAtFinish = failedProgressCalls;
+            failedCompleted             = true;
+        },
+        [&failedProgressCalls]() { ++failedProgressCalls; });
+
+    QVERIFY(failedSubmission.token > 0);
+    QTRY_VERIFY_WITH_TIMEOUT(failedCompleted, 5000);
+    QCOMPARE(failedProgressCallsAtFinish, 1);
+    QCOMPARE(failedProgressCalls, 1);
+    QCOMPARE(failedResults.size(), 1);
+    QCOMPARE(failedResults.front().failure, BandcampStreamProbeFailure::RemoteUnavailable);
 }
 
 void PlaybackTests::streamProbeUsesHostRemoteBuffer()

@@ -1,7 +1,6 @@
 #include "bandcampimportpipeline.h"
 
 #include "bandcamplogging.h"
-#include "bandcampurl.h"
 
 #include <QHash>
 #include <QPointer>
@@ -31,16 +30,6 @@ void BandcampImportPipeline::setInsertHandler(InsertHandler handler)
     m_insertHandler = std::move(handler);
 }
 
-void BandcampImportPipeline::setTotalWork(qsizetype totalWork)
-{
-    const qsizetype boundedTotal = qMax<qsizetype>(0, totalWork);
-    if(m_totalWork == boundedTotal) {
-        return;
-    }
-    m_totalWork = boundedTotal;
-    publishProgress();
-}
-
 void BandcampImportPipeline::enqueue(ImportJob job)
 {
     job.id           = m_nextJobId++;
@@ -63,6 +52,14 @@ void BandcampImportPipeline::enqueue(ImportJob job)
         finishJob(id, ImportJobStage::Cancelled);
     }
     else {
+        if(queued && m_probeHandler) {
+            m_totalProbeItems += queued->tracks.size();
+            const QPointer<BandcampImportPipeline> guard{this};
+            publishProgress();
+            if(!guard) {
+                return;
+            }
+        }
         pump();
     }
 }
@@ -116,10 +113,6 @@ void BandcampImportPipeline::cancel()
         }
     }
     for(const ImportJob& job : std::as_const(cancelledJobs)) {
-        completeRelease(job);
-        if(!guard) {
-            return;
-        }
         emit jobFinished(job);
         if(!guard) {
             return;
@@ -141,14 +134,21 @@ bool BandcampImportPipeline::hasActiveWork() const
     });
 }
 
+bool BandcampImportPipeline::hasPendingProbeWork() const
+{
+    return std::any_of(m_jobs.cbegin(), m_jobs.cend(), [](const ImportJob& job) {
+        return job.stage == ImportJobStage::Queued || job.stage == ImportJobStage::Probing;
+    });
+}
+
 qsizetype BandcampImportPipeline::completedWork() const
 {
-    return m_completedWork;
+    return m_completedProbeItems;
 }
 
 qsizetype BandcampImportPipeline::totalWork() const
 {
-    return m_totalWork;
+    return m_totalProbeItems;
 }
 
 ImportJob* BandcampImportPipeline::findJob(quint64 id)
@@ -200,9 +200,7 @@ void BandcampImportPipeline::pump()
                 for(const BandcampResolvedTrack& track : std::as_const(m_jobs.at(index).tracks)) {
                     m_jobs[index].importTracks.append({track, {}});
                 }
-                m_jobs[index].stage  = ImportJobStage::Probed;
-                const ImportJob copy = m_jobs.at(index);
-                completeRelease(copy);
+                m_jobs[index].stage = ImportJobStage::Probed;
                 if(!guard || m_stopping) {
                     break;
                 }
@@ -213,11 +211,18 @@ void BandcampImportPipeline::pump()
             ++activeProbes;
             const ImportJob copy       = m_jobs.at(index);
             const ProbeHandler handler = m_probeHandler;
-            handler(copy, [guard, id](QList<BandcampStreamProbeResult> results) mutable {
-                if(guard) {
-                    guard->finishProbe(id, std::move(results));
-                }
-            });
+            handler(
+                copy,
+                [guard, id]() mutable {
+                    if(guard) {
+                        guard->finishProbeItem(id);
+                    }
+                },
+                [guard, id](QList<BandcampStreamProbeResult> results) mutable {
+                    if(guard) {
+                        guard->finishProbe(id, std::move(results));
+                    }
+                });
             if(!guard || m_stopping) {
                 break;
             }
@@ -263,12 +268,26 @@ void BandcampImportPipeline::pump()
     }
 }
 
+void BandcampImportPipeline::finishProbeItem(quint64 id)
+{
+    ImportJob* job = findJob(id);
+    if(!job || job->stage != ImportJobStage::Probing || m_stopping || job->completedProbeItems >= job->tracks.size()) {
+        return;
+    }
+    ++job->completedProbeItems;
+    ++m_completedProbeItems;
+    publishProgress();
+}
+
 void BandcampImportPipeline::finishProbe(quint64 id, QList<BandcampStreamProbeResult> results)
 {
     ImportJob* job = findJob(id);
     if(!job || job->stage != ImportJobStage::Probing || m_stopping) {
         return;
     }
+    const qsizetype missingProgress = job->tracks.size() - job->completedProbeItems;
+    job->completedProbeItems        = job->tracks.size();
+    m_completedProbeItems += missingProgress;
     job->probeResults = std::move(results);
     QHash<qint64, BandcampStreamProbeResult> resultsByTrack;
     resultsByTrack.reserve(job->probeResults.size());
@@ -289,10 +308,9 @@ void BandcampImportPipeline::finishProbe(quint64 id, QList<BandcampStreamProbeRe
         }
         job->importTracks.append({track, std::move(observed)});
     }
-    job->stage           = ImportJobStage::Probed;
-    const ImportJob copy = *job;
+    job->stage = ImportJobStage::Probed;
     const QPointer<BandcampImportPipeline> guard{this};
-    completeRelease(copy);
+    publishProgress();
     if(guard) {
         pump();
     }
@@ -341,10 +359,6 @@ void BandcampImportPipeline::finishJob(quint64 id, ImportJobStage stage)
     job->stage           = stage;
     const ImportJob copy = *job;
     const QPointer<BandcampImportPipeline> guard{this};
-    completeRelease(copy);
-    if(!guard) {
-        return;
-    }
     emit jobFinished(copy);
     if(!guard) {
         return;
@@ -358,23 +372,9 @@ void BandcampImportPipeline::finishJob(quint64 id, ImportJobStage stage)
     }
 }
 
-void BandcampImportPipeline::completeRelease(const ImportJob& job)
-{
-    if(job.scope.page.kind == BandcampPageKind::Discography || job.scope.page.url.isEmpty()) {
-        return;
-    }
-    const QString key = bandcampPageKey(job.scope.page);
-    if(m_completedReleaseKeys.contains(key)) {
-        return;
-    }
-    m_completedReleaseKeys.insert(key);
-    ++m_completedWork;
-    publishProgress();
-}
-
 void BandcampImportPipeline::publishProgress()
 {
-    emit progressChanged(qMin(m_completedWork, m_totalWork), m_totalWork);
+    emit progressChanged(m_completedProbeItems, m_totalProbeItems);
 }
 
 void BandcampImportPipeline::pruneFinishedFront()
