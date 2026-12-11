@@ -43,6 +43,8 @@ class BandcampImportPipelineTests final : public QObject
 private slots:
     void probesTwoJobsConcurrently();
     void commitsInArrivalOrderAfterOutOfOrderProbes();
+    void reportsPerTrackProgressAndReconcilesBatchCompletion();
+    void excludesNonProbedJobsFromProgressTotal();
     void skipsProbeStageWhenDisabled();
     void failsJobsAndCancelsActiveWork();
     void emitsBecameIdleOnceWhenQueueDrains();
@@ -55,7 +57,8 @@ void BandcampImportPipelineTests::probesTwoJobsConcurrently()
     QList<ImportJob> finished;
     QList<quint64> cancelledProbes;
     pipeline.setProbeHandler(
-        [&probes](const ImportJob& job, BandcampImportPipeline::ProbeCompletion completion) {
+        [&probes](const ImportJob& job, BandcampImportPipeline::ProbeProgress,
+                  BandcampImportPipeline::ProbeCompletion completion) {
             probes.append({job.id, std::move(completion)});
         },
         [&cancelledProbes](const ImportJob& job) { cancelledProbes.append(job.id); });
@@ -90,7 +93,8 @@ void BandcampImportPipelineTests::commitsInArrivalOrderAfterOutOfOrderProbes()
     QList<quint64> inserted;
     QList<quint64> finished;
     QList<QPair<qsizetype, qsizetype>> progress;
-    pipeline.setProbeHandler([&probes](const ImportJob& job, BandcampImportPipeline::ProbeCompletion completion) {
+    pipeline.setProbeHandler([&probes](const ImportJob& job, BandcampImportPipeline::ProbeProgress,
+                                       BandcampImportPipeline::ProbeCompletion completion) {
         probes.append({job.id, std::move(completion)});
     });
     pipeline.setCommitHandler([&commits](const ImportJob& job, BandcampImportPipeline::CommitCompletion completion) {
@@ -104,8 +108,6 @@ void BandcampImportPipelineTests::commitsInArrivalOrderAfterOutOfOrderProbes()
                      [&finished](const ImportJob& job) { finished.append(job.id); });
     QObject::connect(&pipeline, &BandcampImportPipeline::progressChanged, &pipeline,
                      [&progress](qsizetype completed, qsizetype total) { progress.append({completed, total}); });
-    pipeline.setTotalWork(3);
-
     for(qsizetype index = 0; index < 3; ++index) {
         ImportJob job{successfulScope(index)};
         job.tracks.append(std::get<BandcampResolvedTrack>(
@@ -152,6 +154,86 @@ void BandcampImportPipelineTests::commitsInArrivalOrderAfterOutOfOrderProbes()
     QVERIFY(pipeline.isIdle());
 }
 
+void BandcampImportPipelineTests::reportsPerTrackProgressAndReconcilesBatchCompletion()
+{
+    BandcampImportPipeline pipeline;
+    using PendingProbe = QPair<BandcampImportPipeline::ProbeProgress, BandcampImportPipeline::ProbeCompletion>;
+    QList<PendingProbe> probes;
+    QList<QPair<qsizetype, qsizetype>> progress;
+    pipeline.setProbeHandler([&probes](const ImportJob&, BandcampImportPipeline::ProbeProgress tick,
+                                       BandcampImportPipeline::ProbeCompletion completion) {
+        probes.append({std::move(tick), std::move(completion)});
+    });
+    pipeline.setCommitHandler(
+        [](const ImportJob&, BandcampImportPipeline::CommitCompletion completion) { completion(successfulCommit()); });
+    pipeline.setInsertHandler([](const ImportJob&) { return true; });
+    QObject::connect(&pipeline, &BandcampImportPipeline::progressChanged, &pipeline,
+                     [&progress](qsizetype completed, qsizetype total) { progress.append({completed, total}); });
+
+    for(qsizetype index = 0; index < 2; ++index) {
+        ImportJob job{successfulScope(index)};
+        BandcampResolvedTrack second = std::get<BandcampResolvedTrack>(
+            std::get<ResolutionSuccess<BandcampResolvedData>>(job.scope.outcome).value);
+        second.track.id += 10;
+        job.tracks.append(std::get<BandcampResolvedTrack>(
+            std::get<ResolutionSuccess<BandcampResolvedData>>(job.scope.outcome).value));
+        job.tracks.append(std::move(second));
+        pipeline.enqueue(std::move(job));
+    }
+
+    QCOMPARE(pipeline.completedWork(), qsizetype{0});
+    QCOMPARE(pipeline.totalWork(), qsizetype{4});
+    probes[0].first();
+    probes[0].first();
+    QCOMPARE(pipeline.completedWork(), qsizetype{2});
+    QCOMPARE(progress.back(), (QPair<qsizetype, qsizetype>{2, 4}));
+
+    probes[0].second({successfulProbe(1), successfulProbe(11)});
+    probes[0].first();
+    QCOMPARE(pipeline.completedWork(), qsizetype{2});
+    QVERIFY(!pipeline.isIdle());
+
+    probes[1].first();
+    QCOMPARE(pipeline.completedWork(), qsizetype{3});
+    QCOMPARE(progress.back(), (QPair<qsizetype, qsizetype>{3, 4}));
+    probes[1].second({successfulProbe(2), successfulProbe(12)});
+    QCOMPARE(pipeline.completedWork(), qsizetype{4});
+    QCOMPARE(progress.back(), (QPair<qsizetype, qsizetype>{4, 4}));
+    QVERIFY(pipeline.isIdle());
+}
+
+void BandcampImportPipelineTests::excludesNonProbedJobsFromProgressTotal()
+{
+    BandcampImportPipeline pipeline;
+    QList<BandcampImportPipeline::ProbeCompletion> probes;
+    pipeline.setProbeHandler(
+        [&probes](const ImportJob&, BandcampImportPipeline::ProbeProgress,
+                  BandcampImportPipeline::ProbeCompletion completion) { probes.append(std::move(completion)); });
+
+    ImportJob admissionFailure{successfulScope(0)};
+    admissionFailure.tracks.append(std::get<BandcampResolvedTrack>(
+        std::get<ResolutionSuccess<BandcampResolvedData>>(admissionFailure.scope.outcome).value));
+    admissionFailure.admissionFailure = QStringLiteral("playlist unavailable");
+    pipeline.enqueue(std::move(admissionFailure));
+
+    ImportJob resolutionFailure{successfulScope(1)};
+    resolutionFailure.tracks.append(std::get<BandcampResolvedTrack>(
+        std::get<ResolutionSuccess<BandcampResolvedData>>(resolutionFailure.scope.outcome).value));
+    resolutionFailure.scope.outcome = ResolutionFailure{};
+    pipeline.enqueue(std::move(resolutionFailure));
+
+    QCOMPARE(pipeline.completedWork(), qsizetype{0});
+    QCOMPARE(pipeline.totalWork(), qsizetype{0});
+    QVERIFY(probes.isEmpty());
+
+    ImportJob admitted{successfulScope(2)};
+    admitted.tracks.append(std::get<BandcampResolvedTrack>(
+        std::get<ResolutionSuccess<BandcampResolvedData>>(admitted.scope.outcome).value));
+    pipeline.enqueue(std::move(admitted));
+    QCOMPARE(pipeline.totalWork(), qsizetype{1});
+    pipeline.cancel();
+}
+
 void BandcampImportPipelineTests::skipsProbeStageWhenDisabled()
 {
     BandcampImportPipeline pipeline;
@@ -169,8 +251,6 @@ void BandcampImportPipelineTests::skipsProbeStageWhenDisabled()
     });
     QObject::connect(&pipeline, &BandcampImportPipeline::jobFinished, &pipeline,
                      [&stages](const ImportJob& job) { stages.append(job.stage); });
-    pipeline.setTotalWork(2);
-
     for(qsizetype index = 0; index < 2; ++index) {
         ImportJob job{successfulScope(index)};
         job.tracks.append(std::get<BandcampResolvedTrack>(
@@ -181,7 +261,8 @@ void BandcampImportPipelineTests::skipsProbeStageWhenDisabled()
     QCOMPARE(inserted, (QList<quint64>{1, 2}));
     QCOMPARE(committedTrackCounts, (QList<qsizetype>{1, 1}));
     QCOMPARE(stages, (QList<ImportJobStage>{ImportJobStage::Completed, ImportJobStage::Completed}));
-    QCOMPARE(pipeline.completedWork(), qsizetype{2});
+    QCOMPARE(pipeline.completedWork(), qsizetype{0});
+    QCOMPARE(pipeline.totalWork(), qsizetype{0});
     QVERIFY(pipeline.isIdle());
 }
 
@@ -211,9 +292,8 @@ void BandcampImportPipelineTests::failsJobsAndCancelsActiveWork()
         QList<ImportJob> finished;
         QList<quint64> cancelled;
         pipeline.setProbeHandler(
-            [&probes](const ImportJob&, BandcampImportPipeline::ProbeCompletion completion) {
-                probes.append(std::move(completion));
-            },
+            [&probes](const ImportJob&, BandcampImportPipeline::ProbeProgress,
+                      BandcampImportPipeline::ProbeCompletion completion) { probes.append(std::move(completion)); },
             [&cancelled](const ImportJob& job) { cancelled.append(job.id); });
         QObject::connect(&pipeline, &BandcampImportPipeline::jobFinished, &pipeline,
                          [&finished](const ImportJob& job) { finished.append(job); });
@@ -272,9 +352,9 @@ void BandcampImportPipelineTests::emitsBecameIdleOnceWhenQueueDrains()
         QVERIFY(pipeline.isIdle());
 
         QList<BandcampImportPipeline::ProbeCompletion> probes;
-        pipeline.setProbeHandler([&probes](const ImportJob&, BandcampImportPipeline::ProbeCompletion completion) {
-            probes.append(std::move(completion));
-        });
+        pipeline.setProbeHandler(
+            [&probes](const ImportJob&, BandcampImportPipeline::ProbeProgress,
+                      BandcampImportPipeline::ProbeCompletion completion) { probes.append(std::move(completion)); });
         pipeline.setCommitHandler([](const ImportJob&, BandcampImportPipeline::CommitCompletion completion) {
             completion(successfulCommit());
         });
@@ -306,9 +386,9 @@ void BandcampImportPipelineTests::emitsBecameIdleOnceWhenQueueDrains()
         QVERIFY(idleSpy.isValid());
 
         QList<BandcampImportPipeline::ProbeCompletion> probes;
-        pipeline.setProbeHandler([&probes](const ImportJob&, BandcampImportPipeline::ProbeCompletion completion) {
-            probes.append(std::move(completion));
-        });
+        pipeline.setProbeHandler(
+            [&probes](const ImportJob&, BandcampImportPipeline::ProbeProgress,
+                      BandcampImportPipeline::ProbeCompletion completion) { probes.append(std::move(completion)); });
 
         pipeline.enqueue(ImportJob{successfulScope(0)});
         pipeline.enqueue(ImportJob{successfulScope(1)});

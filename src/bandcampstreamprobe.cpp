@@ -386,6 +386,7 @@ struct BandcampStreamProbe::Request
 {
     QPointer<QObject> callbackContext;
     Completion completion;
+    Progress progress;
     CorrelationContext correlation;
     std::chrono::steady_clock::time_point startedAt{std::chrono::steady_clock::now()};
     std::stop_source cancellation;
@@ -415,7 +416,8 @@ BandcampStreamProbe::~BandcampStreamProbe()
 }
 
 BandcampStreamProbeSubmission BandcampStreamProbe::probe(const QList<BandcampResolvedTrack>& tracks,
-                                                         QObject* callbackContext, Completion completion)
+                                                         QObject* callbackContext, Completion completion,
+                                                         Progress progress)
 {
     if(m_shuttingDown || !callbackContext || !completion) {
         return {.rejection = BandcampStreamProbeFailure::Cancelled};
@@ -431,6 +433,7 @@ BandcampStreamProbeSubmission BandcampStreamProbe::probe(const QList<BandcampRes
     auto request             = std::make_shared<Request>();
     request->callbackContext = callbackContext;
     request->completion      = std::move(completion);
+    request->progress        = std::move(progress);
     if(!tracks.isEmpty()) {
         const BandcampResolvedTrack& firstTrack = tracks.front();
         request->correlation                    = firstTrack.album ? CorrelationContext{.albumId = firstTrack.album->id}
@@ -493,7 +496,8 @@ BandcampStreamProbeSubmission BandcampStreamProbe::probe(const QList<BandcampRes
                               Completion callback;
                               {
                                   const std::scoped_lock lock{request->completionMutex};
-                                  callback = std::move(request->completion);
+                                  callback          = std::move(request->completion);
+                                  request->progress = {};
                               }
                               if(callback && !request->disabled.load(std::memory_order_relaxed)) {
                                   callback(std::move(results));
@@ -530,7 +534,44 @@ BandcampStreamProbeSubmission BandcampStreamProbe::probe(const QList<BandcampRes
           };
     request->finish = finishBatch;
 
-    auto completeItem = [weakRequest, finishBatch](qsizetype index, BandcampStreamProbeResult result) mutable {
+    const bool reportsProgress = static_cast<bool>(request->progress);
+    auto dispatchProgress      = [guard, callbackGuard, weakRequest]() mutable {
+        if(!guard) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            guard,
+            [guard, callbackGuard, weakRequest]() {
+                if(!guard || !callbackGuard) {
+                    return;
+                }
+                const auto request = weakRequest.lock();
+                if(!request || guard->m_shuttingDown || request->disabled.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                QMetaObject::invokeMethod(
+                    callbackGuard,
+                    [guard, callbackGuard, request]() {
+                        if(!guard || !callbackGuard || guard->m_shuttingDown
+                           || request->disabled.load(std::memory_order_relaxed)) {
+                            return;
+                        }
+                        Progress callback;
+                        {
+                            const std::scoped_lock lock{request->completionMutex};
+                            callback = request->progress;
+                        }
+                        if(callback && !request->disabled.load(std::memory_order_relaxed)) {
+                            callback();
+                        }
+                    },
+                    Qt::QueuedConnection);
+            },
+            Qt::QueuedConnection);
+    };
+
+    auto completeItem = [weakRequest, finishBatch, reportsProgress,
+                         dispatchProgress](qsizetype index, BandcampStreamProbeResult result) mutable {
         const auto request = weakRequest.lock();
         if(!request) {
             return;
@@ -545,6 +586,9 @@ BandcampStreamProbeSubmission BandcampStreamProbe::probe(const QList<BandcampRes
             request->results[index]           = std::move(result);
             request->itemCompleted[itemIndex] = true;
             lastItem                          = --request->remaining == 0;
+            if(reportsProgress) {
+                dispatchProgress();
+            }
         }
         if(lastItem) {
             finishBatch(std::nullopt);
@@ -561,6 +605,7 @@ BandcampStreamProbeSubmission BandcampStreamProbe::probe(const QList<BandcampRes
             }
             const std::scoped_lock lock{request->completionMutex};
             request->completion = {};
+            request->progress   = {};
         }
         m_requests.remove(token);
     });
@@ -658,6 +703,7 @@ void BandcampStreamProbe::shutdown()
         {
             const std::scoped_lock lock{request->completionMutex};
             request->completion = {};
+            request->progress   = {};
         }
         request->cancellation.request_stop();
         if(request->deadlineTimer) {

@@ -84,7 +84,7 @@ void BandcampProgressDialog::updateProgress(const BandcampImportProgress& progre
             m_progress->show();
             m_progress->setRange(0, 100);
             m_progress->setValue(percent);
-            m_status->setText(tr("Importing releases… %1 of %2").arg(progress.completedWork).arg(progress.totalWork));
+            m_status->setText(tr("Probing tracks… %1 of %2").arg(progress.completedWork).arg(progress.totalWork));
             break;
         case BandcampImportPhase::Committing:
         case BandcampImportPhase::Finished:

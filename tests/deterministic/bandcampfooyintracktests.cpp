@@ -111,16 +111,22 @@ public:
     { }
 
     BandcampStreamProbeSubmission probe(const QList<BandcampResolvedTrack>& tracks, QObject* callbackContext,
-                                        Completion completion) override
+                                        Completion completion, Progress progress) override
     {
-        const quint64 token = m_nextToken++;
-        m_pending.append([callbackContext, completion = std::move(completion), tracks]() {
+        const quint64 token          = m_nextToken++;
+        const auto completedProgress = std::make_shared<qsizetype>(0);
+        m_progress.append({completedProgress, progress, tracks.size()});
+        m_pending.append([callbackContext, completion = std::move(completion), progress, completedProgress, tracks]() {
             if(!callbackContext) {
                 return;
             }
             QList<BandcampStreamProbeResult> results;
             results.reserve(tracks.size());
             for(const auto& track : tracks) {
+                if(*completedProgress < tracks.size() && progress) {
+                    progress();
+                    ++*completedProgress;
+                }
                 results.append({track.track.id, {}, std::nullopt});
             }
             completion(std::move(results));
@@ -131,13 +137,27 @@ public:
     void cancel(quint64) override
     {
         m_pending.clear();
+        m_progress.clear();
     }
 
     void completePending()
     {
         auto pending = std::move(m_pending);
+        m_progress.clear();
         for(auto& complete : pending) {
             complete();
+        }
+    }
+
+    void completePendingTrack()
+    {
+        if(m_progress.isEmpty()) {
+            return;
+        }
+        PendingProgress& pending = m_progress.first();
+        if(*pending.completed < pending.total && pending.callback) {
+            pending.callback();
+            ++*pending.completed;
         }
     }
 
@@ -147,8 +167,16 @@ public:
     }
 
 private:
+    struct PendingProgress
+    {
+        std::shared_ptr<qsizetype> completed;
+        Progress callback;
+        qsizetype total{0};
+    };
+
     quint64 m_nextToken{1};
     QList<std::function<void()>> m_pending;
+    QList<PendingProgress> m_progress;
 };
 
 class LibraryBoundary
@@ -410,6 +438,7 @@ private slots:
     void importsPlaylistOnlyResidentMetadata();
     void reportsImportProgressAfterResolutionOrProbe_data();
     void reportsImportProgressAfterResolutionOrProbe();
+    void zeroTrackProbeSkipsProbingPhase();
     void countsFailedAndCancelledReleasesAsCompleted();
     void createsNewForForcedAndInitiallyUnsuitableDestinations();
     void preservesOrderedAlbumBlocksAndRepeatedScopes();
@@ -1583,7 +1612,7 @@ void FooyinTrackTests::reportsImportProgressAfterResolutionOrProbe()
     QCOMPARE(progressUpdates.last().completedWork, qsizetype{0});
     QCOMPARE(progressUpdates.last().phase, BandcampImportPhase::Resolving);
 
-    controller.acceptScopeResult(successfulTrackScope(22));
+    controller.acceptScopeResult(probeStreams ? successfulAlbumScope(22) : successfulTrackScope(22));
     QCOMPARE(progressUpdates.last().completedWork, qsizetype{0});
     QCOMPARE(progressUpdates.last().totalWork, qsizetype{1});
     QCOMPARE(progressUpdates.last().phase, BandcampImportPhase::Resolving);
@@ -1597,7 +1626,12 @@ void FooyinTrackTests::reportsImportProgressAfterResolutionOrProbe()
     if(probeStreams) {
         QCOMPARE(progressUpdates.last().phase, BandcampImportPhase::Probing);
         QCOMPARE(progressUpdates.last().completedWork, qsizetype{0});
-        QCOMPARE(progressUpdates.last().totalWork, qsizetype{1});
+        QCOMPARE(progressUpdates.last().totalWork, qsizetype{2});
+
+        probe.completePendingTrack();
+        QCOMPARE(progressUpdates.last().phase, BandcampImportPhase::Probing);
+        QCOMPARE(progressUpdates.last().completedWork, qsizetype{1});
+        QCOMPARE(progressUpdates.last().totalWork, qsizetype{2});
 
         probe.completePending();
         QCOMPARE(progressUpdates.last().phase, BandcampImportPhase::Committing);
@@ -1611,6 +1645,36 @@ void FooyinTrackTests::reportsImportProgressAfterResolutionOrProbe()
     QTRY_COMPARE_WITH_TIMEOUT(playlists.blocks.size(), 1, 3000);
     QCOMPARE(progressUpdates.last().completedWork, qsizetype{1});
     QCOMPARE(progressUpdates.last().phase, BandcampImportPhase::Committing);
+}
+
+void FooyinTrackTests::zeroTrackProbeSkipsProbingPhase()
+{
+    LibraryBoundary host;
+    PlaylistBoundary playlists;
+    playlists.supplyResidents(host.api);
+    const Fooyin::UId destination = playlists.addPlaylist(BandcampPlaylistAvailability::Writable);
+    PendingStreamProbe probe;
+    BandcampImportController controller{24, {}, false, destination, host.api, playlists.api, {}, &probe, true};
+    QList<BandcampImportProgress> progressUpdates;
+    QObject::connect(&controller, &BandcampImportController::progressChanged, &controller,
+                     [&progressUpdates](const BandcampImportProgress& progress) { progressUpdates.append(progress); });
+    controller.start();
+
+    BandcampOperationProgress resolutionProgress;
+    resolutionProgress.operationId = 24;
+    resolutionProgress.phase       = BandcampOperationPhase::Resolving;
+    resolutionProgress.totalWork   = 1;
+    controller.acceptProgress(resolutionProgress);
+
+    BandcampScopeResult scope = successfulAlbumScope(24);
+    auto& success             = std::get<ResolutionSuccess<BandcampResolvedData>>(scope.outcome);
+    std::get<BandcampAlbum>(success.value).tracks.clear();
+    controller.acceptScopeResult(scope);
+    controller.finishResolution({24, 1, 1, 0, 0});
+
+    QCOMPARE(progressUpdates.last().phase, BandcampImportPhase::Committing);
+    QCOMPARE(progressUpdates.last().completedWork, qsizetype{0});
+    QCOMPARE(progressUpdates.last().totalWork, qsizetype{1});
 }
 
 void FooyinTrackTests::countsFailedAndCancelledReleasesAsCompleted()
@@ -2109,6 +2173,9 @@ void FooyinTrackTests::cancellationDuringProbeSkipsResolvedScope()
     connectImportCompletion(controller, finished, summary);
     QObject::connect(&controller, &BandcampImportController::finished, &controller,
                      [&completions](const BandcampImportSummary&) { ++completions; });
+    QList<BandcampImportProgress> progressUpdates;
+    QObject::connect(&controller, &BandcampImportController::progressChanged, &controller,
+                     [&progressUpdates](const BandcampImportProgress& progress) { progressUpdates.append(progress); });
 
     controller.start();
     controller.acceptScopeResult(album ? successfulAlbumScope(18) : successfulTrackScope(18));
@@ -2116,6 +2183,10 @@ void FooyinTrackTests::cancellationDuringProbeSkipsResolvedScope()
     if(resolutionFinished) {
         controller.finishResolution({18, 2, 2, 0, 0});
     }
+    const qsizetype probingUpdatesBeforeCancel
+        = std::count_if(progressUpdates.cbegin(), progressUpdates.cend(), [](const BandcampImportProgress& progress) {
+              return progress.phase == BandcampImportPhase::Probing;
+          });
     controller.cancel();
     controller.cancel();
     if(!resolutionFinished) {
@@ -2134,6 +2205,10 @@ void FooyinTrackTests::cancellationDuringProbeSkipsResolvedScope()
     QCOMPARE(library.snapshotCalls, 0);
     QCOMPARE(library.writeCalls, 0);
     QTRY_VERIFY_WITH_TIMEOUT(probe.children().isEmpty(), 2000);
+    QCOMPARE(std::count_if(
+                 progressUpdates.cbegin(), progressUpdates.cend(),
+                 [](const BandcampImportProgress& progress) { return progress.phase == BandcampImportPhase::Probing; }),
+             probingUpdatesBeforeCancel);
     QCOMPARE(completions, 1);
     QCOMPARE(library.snapshotCalls, 0);
     QVERIFY(playlists.blocks.isEmpty());
