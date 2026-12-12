@@ -3,6 +3,7 @@
 #include "bandcampmodel.h"
 #include "bandcampurl.h"
 
+#include <core/constants.h>
 #include <core/engine/audioformat.h>
 #include <core/track.h>
 #include <core/trackmetadatastore.h>
@@ -18,7 +19,7 @@
 #include <variant>
 
 namespace Fooyin::Bandcamp {
-inline constexpr auto StreamProviderProperty    = "_STREAM_PROVIDER";
+inline constexpr auto StreamProviderProperty    = Fooyin::Constants::PlaybackSource::Provider;
 inline constexpr auto BandcampSourceUrlProperty = "_BANDCAMP_SOURCE_URL";
 inline constexpr auto BandcampStreamUrlProperty = "_BANDCAMP_STREAM_URL";
 inline constexpr auto BandcampExpiresAtProperty = "_BANDCAMP_EXPIRES_AT";
