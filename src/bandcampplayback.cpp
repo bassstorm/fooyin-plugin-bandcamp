@@ -388,9 +388,10 @@ void BandcampPlaybackBridge::persistStreamProperties(const Fooyin::Track& track,
     const QPointer<QObject> context{state->persistenceContext};
     QMetaObject::invokeMethod(
         context,
-        [gateway, context, id = *id, properties, correlation]() mutable {
+        [gateway, context, id = *id, fooyinDbId = track.id(), properties, correlation]() mutable {
             if(gateway && context) {
-                gateway->updateStreamProperties(id, properties, context, correlation, [](FooyinTrackCommitOutcome) { });
+                gateway->updateStreamProperties(id, fooyinDbId, properties, context, correlation,
+                                                [](FooyinTrackCommitOutcome) { });
             }
         },
         Qt::QueuedConnection);

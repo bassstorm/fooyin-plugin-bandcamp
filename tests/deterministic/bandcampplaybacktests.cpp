@@ -2,6 +2,7 @@
 #include "bandcamplogcapture.h"
 #include "bandcampplayback.h"
 #include "bandcampplaybackpreparation.h"
+#include "bandcampplaylistmock.h"
 #include "bandcampstreamprobe.h"
 #include "bandcamptestpages.h"
 #include "bandcamptrackuri.h"
@@ -74,8 +75,17 @@ struct PlaybackLibrary
             ++libraryReads;
             return library;
         };
-        api.playlistTracks = [this]() {
-            return playlist;
+        api.trackForId = [this](int fooyinDbId) {
+            ++trackLookups;
+            for(const Fooyin::Track& resident : library) {
+                if(resident.id() == fooyinDbId) {
+                    return resident;
+                }
+            }
+            return Fooyin::Track{};
+        };
+        api.playlistTracks = [this](const QSet<qint64>& requestedIds) {
+            return Fooyin::Bandcamp::Test::targetedPlaylistTracks(playlist, requestedIds);
         };
         api.metadataStore = []() {
             return std::shared_ptr<Fooyin::TrackMetadataStore>{};
@@ -109,6 +119,7 @@ struct PlaybackLibrary
     std::vector<Fooyin::TrackList> writes;
     std::shared_ptr<QPromise<Fooyin::WriteResult>> pending;
     int libraryReads{0};
+    int trackLookups{0};
     int cancellations{0};
 };
 
@@ -1284,6 +1295,8 @@ void PlaybackTests::playbackPropertiesPreserveTrackAndPersistByBandcampIdentity(
     QCOMPARE(scripting.evaluate(u"[%bitdepth%]"_s, *changed), displayedDepth);
 
     QTRY_COMPARE(host.writes.size(), std::size_t{1});
+    QCOMPARE(host.trackLookups, 1);
+    QCOMPARE(host.libraryReads, 0);
     const Fooyin::Track persisted = host.writes.front().front();
     QCOMPARE(persisted.id(), 812);
     QCOMPARE(parseBandcampTrackUri(persisted.filepath()), std::optional<qint64>{456});
@@ -1369,6 +1382,8 @@ void PlaybackTests::runtimePlaybackPropertiesAreSurfacedAndPersisted()
     QCOMPARE(scripting.evaluate(u"[%bitdepth%]"_s, changed), QString{});
 
     QTRY_COMPARE(host.writes.size(), std::size_t{1});
+    QCOMPARE(host.trackLookups, 1);
+    QCOMPARE(host.libraryReads, 0);
     const Fooyin::Track persisted = host.writes.front().front();
     QCOMPARE(persisted.id(), 813);
     QCOMPARE(parseBandcampTrackUri(persisted.filepath()), std::optional<qint64>{456});

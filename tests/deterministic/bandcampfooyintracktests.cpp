@@ -3,6 +3,7 @@
 #include "bandcamplibrarygateway.h"
 #include "bandcamplogcapture.h"
 #include "bandcamplogging.h"
+#include "bandcampplaylistmock.h"
 #include "bandcampstreamprobe.h"
 #include "bandcamptrackuri.h"
 
@@ -186,7 +187,7 @@ public:
     {
         api.owner          = owner.get();
         api.playlistOwner  = owner.get();
-        api.playlistTracks = []() {
+        api.playlistTracks = [](const QSet<qint64>&) {
             return Fooyin::TrackList{};
         };
         api.tracks = [this]() {
@@ -198,6 +199,23 @@ public:
                 snapshotHook();
             }
             return residents;
+        };
+        api.trackForId = [this](int fooyinDbId) {
+            ++trackLookupCalls;
+            if(trackLookupMiss) {
+                return Fooyin::Track{};
+            }
+            for(const Fooyin::Track& resident : residents) {
+                if(resident.id() == fooyinDbId) {
+                    if(trackLookupMismatch) {
+                        Fooyin::Track mismatched = resident;
+                        mismatched.setFilePath(u"bandcamp://track/43"_s);
+                        return mismatched;
+                    }
+                    return resident;
+                }
+            }
+            return Fooyin::Track{};
         };
         api.metadataStore = [this]() -> std::shared_ptr<Fooyin::TrackMetadataStore> {
             return store;
@@ -242,10 +260,13 @@ public:
     std::vector<std::shared_ptr<QPromise<Fooyin::WriteResult>>> promises;
     std::size_t promiseIndex{0};
     int snapshotCalls{0};
+    int trackLookupCalls{0};
     int writeCalls{0};
     int cancelCalls{0};
     bool invalidWriteRequest{false};
     int snapshotDelayMs{0};
+    bool trackLookupMiss{false};
+    bool trackLookupMismatch{false};
     std::function<void()> snapshotHook;
     std::function<void()> writeHook;
 };
@@ -297,13 +318,10 @@ struct PlaylistBoundary
     void supplyResidents(FooyinLibraryApi& libraryApi)
     {
         libraryApi.playlistOwner  = owner.get();
-        libraryApi.playlistTracks = [this]() {
+        libraryApi.playlistTracks = [this](const QSet<qint64>& requestedIds) {
             ++snapshotCalls;
-            Fooyin::TrackList snapshot;
-            for(const Fooyin::TrackList& playlist : residents) {
-                snapshot.insert(snapshot.end(), playlist.cbegin(), playlist.cend());
-            }
-            return snapshot;
+            lastRequestedIds = requestedIds;
+            return Fooyin::Bandcamp::Test::targetedPlaylistTracks(residents, requestedIds);
         };
     }
 
@@ -316,6 +334,7 @@ struct PlaylistBoundary
     QList<Fooyin::TrackList> residents;
     QStringList names;
     int snapshotCalls{0};
+    QSet<qint64> lastRequestedIds;
     int createCalls{0};
     bool failCreate{false};
     std::function<void()> createHook;
@@ -419,6 +438,9 @@ private slots:
     void mergesOnlyTransportAndPreservesResidentMetadata_data();
     void mergesOnlyTransportAndPreservesResidentMetadata();
     void mergesObservedStreamPropertiesAndPreservesResidentState();
+    void usesDirectResidentLookupAndAvoidsFullSnapshots();
+    void streamPropertiesHintFallbacksToLibraryAndPlaylist_data();
+    void streamPropertiesHintFallbacksToLibraryAndPlaylist();
     void updatesStreamPropertiesFromFirstPlaylistResident();
     void logsStreamPropertyDeltasAtDebugWithoutTrace();
     void serializesSharedGatewaySnapshotsAcrossWrites();
@@ -825,6 +847,88 @@ void FooyinTrackTests::mergesObservedStreamPropertiesAndPreservesResidentState()
     QVERIFY(std::holds_alternative<FooyinTrackCommitSuccess>(outcome));
 }
 
+void FooyinTrackTests::usesDirectResidentLookupAndAvoidsFullSnapshots()
+{
+    LibraryBoundary library;
+    PlaylistBoundary playlists;
+    playlists.supplyResidents(library.api);
+    Fooyin::Track resident = residentWithUserEdits(711);
+    library.residents      = {resident};
+    library.makeWriteAvailable();
+
+    BandcampLibraryGateway gateway{library.api};
+    QObject receiver;
+    bool completed = false;
+    FooyinTrackCommitOutcome outcome;
+    BandcampStreamProperties properties;
+    properties.codec      = u"FLAC"_s;
+    properties.sampleRate = 96'000;
+
+    gateway.updateStreamProperties(42, 711, properties, &receiver, {.trackId = 42},
+                                   [&](FooyinTrackCommitOutcome result) {
+                                       outcome   = std::move(result);
+                                       completed = true;
+                                   });
+
+    QTRY_COMPARE(library.writeCalls, 1);
+    QCOMPARE(library.trackLookupCalls, 1);
+    QCOMPARE(library.snapshotCalls, 0);
+    QCOMPARE(playlists.snapshotCalls, 0);
+    QCOMPARE(library.writeInputs.front().front().id(), 711);
+    QCOMPARE(library.writeInputs.front().front().codec(), u"FLAC"_s);
+
+    library.finishWrite(0, {Fooyin::WriteState::Completed, 1, 0});
+    QTRY_VERIFY(completed);
+    QVERIFY(std::holds_alternative<FooyinTrackCommitSuccess>(outcome));
+}
+
+void FooyinTrackTests::streamPropertiesHintFallbacksToLibraryAndPlaylist_data()
+{
+    QTest::addColumn<int>("hint");
+    QTest::addColumn<bool>("miss");
+    QTest::addColumn<bool>("mismatch");
+    QTest::newRow("hint-miss") << 711 << true << false;
+    QTest::newRow("mismatched-uri") << 711 << false << true;
+    QTest::newRow("idless-hint") << 0 << false << false;
+}
+
+void FooyinTrackTests::streamPropertiesHintFallbacksToLibraryAndPlaylist()
+{
+    QFETCH(int, hint);
+    QFETCH(bool, miss);
+    QFETCH(bool, mismatch);
+    LibraryBoundary library;
+    PlaylistBoundary playlists;
+    playlists.supplyResidents(library.api);
+    library.residents           = {residentWithUserEdits(711)};
+    library.trackLookupMiss     = miss;
+    library.trackLookupMismatch = mismatch;
+    library.makeWriteAvailable();
+
+    BandcampLibraryGateway gateway{library.api};
+    QObject receiver;
+    bool completed = false;
+    FooyinTrackCommitOutcome outcome;
+    BandcampStreamProperties properties;
+    properties.codec = u"FLAC"_s;
+
+    gateway.updateStreamProperties(42, hint, properties, &receiver, {.trackId = 42},
+                                   [&](FooyinTrackCommitOutcome result) {
+                                       outcome   = std::move(result);
+                                       completed = true;
+                                   });
+
+    QTRY_COMPARE(library.writeCalls, 1);
+    QCOMPARE(library.trackLookupCalls, hint > 0 ? 1 : 0);
+    QCOMPARE(library.snapshotCalls, 1);
+    QCOMPARE(playlists.snapshotCalls, 0);
+    QCOMPARE(library.writeInputs.front().front().codec(), u"FLAC"_s);
+
+    library.finishWrite(0, {Fooyin::WriteState::Completed, 1, 0});
+    QTRY_VERIFY(completed);
+    QVERIFY(std::holds_alternative<FooyinTrackCommitSuccess>(outcome));
+}
+
 void FooyinTrackTests::updatesStreamPropertiesFromFirstPlaylistResident()
 {
     LibraryBoundary library;
@@ -843,13 +947,14 @@ void FooyinTrackTests::updatesStreamPropertiesFromFirstPlaylistResident()
     BandcampStreamProperties properties;
     properties.codec      = u"FLAC"_s;
     properties.sampleRate = 96'000;
-    gateway.updateStreamProperties(42, properties, &receiver, {.trackId = 42}, [&](FooyinTrackCommitOutcome result) {
+    gateway.updateStreamProperties(42, 0, properties, &receiver, {.trackId = 42}, [&](FooyinTrackCommitOutcome result) {
         outcome   = std::move(result);
         completed = true;
     });
 
     QTRY_COMPARE(library.writeCalls, 1);
     QCOMPARE(playlists.snapshotCalls, 1);
+    QCOMPARE(playlists.lastRequestedIds, QSet<qint64>{42});
     QCOMPARE(library.writeInputs.front().size(), std::size_t{1});
     const Fooyin::Track written = library.writeInputs.front().front();
     QCOMPARE(written.id(), 711);
@@ -880,7 +985,7 @@ void FooyinTrackTests::logsStreamPropertyDeltasAtDebugWithoutTrace()
     properties.sampleRate = 96'000;
 
     LogCapture logs{u"fy.bandcamp.tracks.debug=true\nfy.trace.bandcamp.tracks.debug=false"_s};
-    gateway.updateStreamProperties(42, properties, &receiver, {.trackId = 42}, [&](FooyinTrackCommitOutcome result) {
+    gateway.updateStreamProperties(42, 0, properties, &receiver, {.trackId = 42}, [&](FooyinTrackCommitOutcome result) {
         outcome   = std::move(result);
         completed = true;
     });
@@ -930,7 +1035,7 @@ void FooyinTrackTests::serializesSharedGatewaySnapshotsAcrossWrites()
     BandcampStreamProperties properties;
     properties.codec   = u"AAC"_s;
     properties.bitrate = 256;
-    gateway.updateStreamProperties(42, properties, &receiver, {.trackId = 42}, [&](FooyinTrackCommitOutcome result) {
+    gateway.updateStreamProperties(42, 0, properties, &receiver, {.trackId = 42}, [&](FooyinTrackCommitOutcome result) {
         propertiesOutcome   = std::move(result);
         propertiesCompleted = true;
     });
@@ -1002,6 +1107,7 @@ void FooyinTrackTests::refreshesResidentReleaseTransportInOneWrite()
     QTRY_COMPARE(library.writeCalls, 1);
     QCOMPARE(library.snapshotCalls, 1);
     QCOMPARE(playlists.snapshotCalls, 1);
+    QCOMPARE(playlists.lastRequestedIds, (QSet<qint64>{43, 44, 45, 46}));
     QCOMPARE(library.writeInputs.front().size(), std::size_t{1});
     const Fooyin::Track written = library.writeInputs.front().front();
     QCOMPARE(written.id(), 801);
@@ -1099,14 +1205,14 @@ void FooyinTrackTests::cancelsOnlyTheRequestedGatewayWrite()
     FooyinTrackCommitOutcome secondOutcome;
     BandcampStreamProperties firstProperties;
     firstProperties.codec    = u"FLAC"_s;
-    const quint64 firstToken = gateway.updateStreamProperties(42, firstProperties, &receiver, {.trackId = 42},
+    const quint64 firstToken = gateway.updateStreamProperties(42, 0, firstProperties, &receiver, {.trackId = 42},
                                                               [&](FooyinTrackCommitOutcome result) {
                                                                   firstOutcome   = std::move(result);
                                                                   firstCompleted = true;
                                                               });
     BandcampStreamProperties secondProperties;
     secondProperties.codec    = u"AAC"_s;
-    const quint64 secondToken = gateway.updateStreamProperties(42, secondProperties, &receiver, {.trackId = 42},
+    const quint64 secondToken = gateway.updateStreamProperties(42, 0, secondProperties, &receiver, {.trackId = 42},
                                                                [&](FooyinTrackCommitOutcome result) {
                                                                    secondOutcome   = std::move(result);
                                                                    secondCompleted = true;
@@ -1267,7 +1373,7 @@ void FooyinTrackTests::serializesOnlyWithinOneSubmission()
 
     QTRY_COMPARE(library.writeCalls, 1);
     QCOMPARE(library.snapshotCalls, 1);
-    QCOMPARE(playlists.snapshotCalls, 1);
+    QCOMPARE(playlists.snapshotCalls, playlistOnly ? 1 : 0);
     Fooyin::Track latest = library.writeInputs.front().front();
     latest.setTitle(u"Edit visible when queued work starts"_s);
     latest.replaceExtraTag(u"MOOD"_s, u"latest mood"_s);
@@ -1282,7 +1388,7 @@ void FooyinTrackTests::serializesOnlyWithinOneSubmission()
     QTRY_VERIFY(firstDone);
     QTRY_COMPARE(library.writeCalls, 2);
     QCOMPARE(library.snapshotCalls, 2);
-    QCOMPARE(playlists.snapshotCalls, 2);
+    QCOMPARE(playlists.snapshotCalls, playlistOnly ? 2 : 0);
     QCOMPARE(library.writeInputs.at(1).front().title(), u"Edit visible when queued work starts"_s);
     QCOMPARE(library.writeInputs.at(1).front().extraTag(u"MOOD"_s), QStringList{u"latest mood"_s});
     QCOMPARE(library.writeInputs.at(1).front().hash(), u"latest hash"_s);

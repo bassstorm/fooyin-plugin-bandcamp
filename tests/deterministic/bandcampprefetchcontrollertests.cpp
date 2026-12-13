@@ -61,7 +61,7 @@ public:
             ++snapshotCalls;
             return residents;
         };
-        api.playlistTracks = []() {
+        api.playlistTracks = [](const QSet<qint64>&) {
             return Fooyin::TrackList{};
         };
         api.metadataStore = []() {

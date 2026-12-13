@@ -1,8 +1,10 @@
 #include "bandcampfakenetwork.h"
 #include "bandcamplogcapture.h"
+#include "bandcampplaylistmock.h"
 #include "bandcamprefreshcontroller.h"
 #include "bandcampsettings.h"
 #include "bandcamptestpages.h"
+#include "bandcamptrackuri.h"
 
 #include <QDateTime>
 #include <QPromise>
@@ -79,8 +81,8 @@ struct LibraryBoundary
             }
             return library;
         };
-        api.playlistTracks = [this]() {
-            return playlist;
+        api.playlistTracks = [this](const QSet<qint64>& requestedIds) {
+            return Fooyin::Bandcamp::Test::targetedPlaylistTracks(playlist, requestedIds);
         };
         api.metadataStore = []() {
             return std::shared_ptr<Fooyin::TrackMetadataStore>{};
