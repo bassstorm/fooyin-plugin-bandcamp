@@ -52,7 +52,7 @@ FooyinTrackCommitFailure failure(FooyinTrackCommitErrorCode code, qint64 trackId
     return {.code = code, .trackId = trackId, .reason = std::move(reason)};
 }
 
-void cancelPhysicalWrite(const std::function<void()>& cancelWrite)
+void cancelPhysicalWrite(std::function<void()> cancelWrite)
 {
     if(cancelWrite) {
         cancelWrite();
@@ -772,7 +772,7 @@ void BandcampLibraryGateway::beginWrite(quint64 token, const CommitRequest& requ
     QObject::connect(watcher, &QFutureWatcher<Fooyin::WriteResult>::finished, this,
                      [this, token]() { onWriteFinished(token); });
     watcher->setFuture(writeRequest.finished);
-    if(m_active->withdrawn || m_active->timedOut) {
+    if(m_active->withdrawn) {
         cancelPhysicalWrite(m_active->cancelWrite);
         if(!guard || !m_active || m_active->request.token != token) {
             return;
@@ -793,15 +793,11 @@ void BandcampLibraryGateway::onWriteFinished(quint64 token)
     if(!m_active || m_active->request.token != token || !m_active->watcher) {
         return;
     }
-    const QPointer<BandcampLibraryGateway> guard{this};
-    if(!m_active->timedOut && m_active->deadline.elapsed() >= m_active->request.timeoutMs) {
+    if(m_active->deadline.elapsed() >= m_active->request.timeoutMs) {
         onTimeout(token);
-    }
-    if(!guard || !m_active || m_active->request.token != token) {
         return;
     }
-    if(m_active->timedOut || (m_active->withdrawn && !m_active->request.reportsCancellation())
-       || !m_active->request.callbackContext) {
+    if((m_active->withdrawn && !m_active->request.reportsCancellation()) || !m_active->request.callbackContext) {
         abandonActive();
         return;
     }
@@ -844,28 +840,26 @@ void BandcampLibraryGateway::onWriteFinished(quint64 token)
 
 void BandcampLibraryGateway::onTimeout(quint64 token)
 {
-    if(!m_active || m_active->request.token != token || m_active->timedOut) {
+    if(!m_active || m_active->request.token != token) {
         return;
     }
 
-    m_active->timedOut = true;
-    const QPointer<BandcampLibraryGateway> guard{this};
-    cancelPhysicalWrite(m_active->cancelWrite);
-    if(!guard || !m_active || m_active->request.token != token) {
-        return;
+    auto cancelWrite = std::move(m_active->cancelWrite);
+    // Detach first: cancellation can synchronously complete the host future.
+    if(m_active->withdrawn) {
+        if(m_active->request.reportsCancellation()) {
+            failActive(
+                failure(FooyinTrackCommitErrorCode::Cancelled, 0, QStringLiteral("The library update was withdrawn.")));
+        }
+        else {
+            abandonActive();
+        }
     }
-    FooyinTrackCommitFailure error = failure(FooyinTrackCommitErrorCode::PersistenceFailed, 0,
-                                             QStringLiteral("The active library write timed out."));
-    if(!m_active->watcher && !m_active->enteringWrite) {
-        failActive(std::move(error));
-        return;
+    else {
+        failActive(failure(FooyinTrackCommitErrorCode::PersistenceFailed, 0,
+                           QStringLiteral("The active library write timed out.")));
     }
-    logFailure(m_active->request.correlation, error);
-    if(!m_active->callbackDelivered && m_active->request.callbackContext) {
-        m_active->callbackDelivered = true;
-        deliver(m_active->request.callbackContext, std::move(m_active->request.completion), error,
-                m_active->request.correlation);
-    }
+    cancelPhysicalWrite(std::move(cancelWrite));
 }
 
 void BandcampLibraryGateway::withdraw(quint64 token)
@@ -918,8 +912,7 @@ void BandcampLibraryGateway::finishActive(FooyinTrackCommitOutcome outcome)
             logFailure(active.request.correlation, *error);
         }
     }
-    if(!active.callbackDelivered && (!active.withdrawn || active.request.reportsCancellation())
-       && active.request.callbackContext) {
+    if((!active.withdrawn || active.request.reportsCancellation()) && active.request.callbackContext) {
         deliver(active.request.callbackContext, std::move(active.request.completion), std::move(outcome),
                 active.request.correlation);
     }

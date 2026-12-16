@@ -154,8 +154,6 @@ private:
         QPointer<QFutureWatcher<Fooyin::WriteResult>> watcher;
         std::function<void()> cancelWrite;
         QElapsedTimer deadline;
-        bool timedOut{false};
-        bool callbackDelivered{false};
         bool withdrawn{false};
         bool enteringWrite{false};
     };

@@ -230,7 +230,13 @@ public:
             if(writeHook) {
                 writeHook();
             }
-            return Fooyin::WriteRequest{[this]() { ++cancelCalls; }, promise->future()};
+            return Fooyin::WriteRequest{[this]() {
+                                            ++cancelCalls;
+                                            if(cancelHook) {
+                                                cancelHook();
+                                            }
+                                        },
+                                        promise->future()};
         };
     }
 
@@ -269,6 +275,7 @@ public:
     bool trackLookupMismatch{false};
     std::function<void()> snapshotHook;
     std::function<void()> writeHook;
+    std::function<void()> cancelHook;
 };
 
 struct PlaylistBoundary
@@ -452,6 +459,11 @@ private slots:
     void serializesOnlyWithinOneSubmission_data();
     void serializesOnlyWithinOneSubmission();
     void timeoutDoesNotPoisonQueuedCommit();
+    void timeoutDetachesBeforeReentrantCancellation();
+    void timeoutWhileCancellingPreservesWithdrawal();
+    void withdrawnWriteTimeoutReleasesQueue_data();
+    void withdrawnWriteTimeoutReleasesQueue();
+    void timeoutDuringHostWriteEntryCancelsReturnedRequest();
     void activeDeadlineIncludesSnapshotWork();
     void guardsCallbacksAndObjectLifetimes();
     void correlatesAndRedactsEffectiveTransportChanges();
@@ -1409,30 +1421,226 @@ void FooyinTrackTests::timeoutDoesNotPoisonQueuedCommit()
     BandcampLibraryGateway gateway{library.api};
     QObject receiver;
 
-    bool timedOut  = false;
-    bool completed = false;
+    int timeoutCallbacks = 0;
+    int completions      = 0;
     FooyinTrackCommitOutcome timeoutOutcome;
     FooyinTrackCommitOutcome result;
     submit(
         gateway, {memberTrack()}, &receiver,
         [&](FooyinTrackCommitOutcome value) {
             timeoutOutcome = std::move(value);
-            timedOut       = true;
+            ++timeoutCallbacks;
         },
-        5);
+        150);
     submit(gateway, {memberTrack(42, OtherSignedStream)}, &receiver, [&](FooyinTrackCommitOutcome value) {
-        result    = std::move(value);
-        completed = true;
+        result = std::move(value);
+        ++completions;
     });
 
-    QTRY_VERIFY(timedOut);
-    QVERIFY(std::holds_alternative<FooyinTrackCommitFailure>(timeoutOutcome));
-    QCOMPARE(library.writeCalls, 1);
+    QTRY_COMPARE(library.writeCalls, 1);
+    QPointer<QFutureWatcherBase> firstWatcher = gateway.findChild<QFutureWatcherBase*>();
+    QVERIFY(firstWatcher);
+    QTRY_COMPARE(timeoutCallbacks, 1);
+    QCOMPARE(std::get<FooyinTrackCommitFailure>(timeoutOutcome).code, FooyinTrackCommitErrorCode::PersistenceFailed);
+    QCOMPARE(library.cancelCalls, 1);
+    QTRY_COMPARE(library.writeCalls, 2);
+    QTRY_VERIFY(!firstWatcher);
     library.finishWrite(0, {Fooyin::WriteState::Completed, 1, 0});
+    library.finishWrite(1, {Fooyin::WriteState::Completed, 1, 0});
+    QTRY_COMPARE(completions, 1);
+    QCOMPARE(timeoutCallbacks, 1);
+    QVERIFY(std::holds_alternative<FooyinTrackCommitSuccess>(result));
+}
+
+void FooyinTrackTests::timeoutDetachesBeforeReentrantCancellation()
+{
+    LibraryBoundary library;
+    library.residents = {residentWithUserEdits(704)};
+    library.makeWriteAvailable();
+    library.cancelHook = [&library]() {
+        library.finishWrite(0, {Fooyin::WriteState::Cancelled, 0, 0});
+        QCoreApplication::processEvents();
+    };
+    BandcampLibraryGateway gateway{library.api};
+    QObject receiver;
+    int callbacks = 0;
+    FooyinTrackCommitOutcome outcome;
+    submit(
+        gateway, {memberTrack()}, &receiver,
+        [&](FooyinTrackCommitOutcome value) {
+            outcome = std::move(value);
+            ++callbacks;
+        },
+        20);
+
+    QTRY_COMPARE(callbacks, 1);
+    QCOMPARE(library.cancelCalls, 1);
+    QCOMPARE(std::get<FooyinTrackCommitFailure>(outcome).code, FooyinTrackCommitErrorCode::PersistenceFailed);
+    QTest::qWait(10);
+    QCOMPARE(callbacks, 1);
+}
+
+void FooyinTrackTests::timeoutWhileCancellingPreservesWithdrawal()
+{
+    LibraryBoundary library;
+    library.residents = {residentWithUserEdits(704)};
+    library.makeWriteAvailable();
+    library.makeWriteAvailable();
+    library.cancelHook = [&library]() {
+        if(library.cancelCalls == 1) {
+            QTest::qWait(60);
+        }
+        else {
+            library.finishWrite(0, {Fooyin::WriteState::Cancelled, 0, 0});
+            QCoreApplication::processEvents();
+        }
+    };
+    BandcampLibraryGateway gateway{library.api};
+    QObject receiver;
+    int callbacks     = 0;
+    int nextCallbacks = 0;
+    FooyinTrackCommitOutcome outcome;
+    FooyinTrackCommitOutcome nextOutcome;
+    const quint64 token = gateway.refreshReleaseTransport(
+        {resolvedTransport(memberTrack(42, OtherSignedStream))}, &receiver, {.trackId = 42},
+        [&](FooyinTrackCommitOutcome value) {
+            outcome = std::move(value);
+            ++callbacks;
+        },
+        25);
+    submit(gateway, {memberTrack()}, &receiver, [&](FooyinTrackCommitOutcome value) {
+        nextOutcome = std::move(value);
+        ++nextCallbacks;
+    });
+
+    QTRY_COMPARE(library.writeCalls, 1);
+    gateway.cancelRequest(token);
+    QTRY_COMPARE(callbacks, 1);
+    QCOMPARE(std::get<FooyinTrackCommitFailure>(outcome).code, FooyinTrackCommitErrorCode::Cancelled);
+    QCOMPARE(library.cancelCalls, 2);
     QTRY_COMPARE(library.writeCalls, 2);
     library.finishWrite(1, {Fooyin::WriteState::Completed, 1, 0});
-    QTRY_VERIFY(completed);
-    QVERIFY(std::holds_alternative<FooyinTrackCommitSuccess>(result));
+    QTRY_COMPARE(nextCallbacks, 1);
+    QVERIFY(std::holds_alternative<FooyinTrackCommitSuccess>(nextOutcome));
+    QCOMPARE(callbacks, 1);
+}
+
+void FooyinTrackTests::withdrawnWriteTimeoutReleasesQueue_data()
+{
+    QTest::addColumn<int>("withdrawal");
+    QTest::newRow("import request") << 0;
+    QTest::newRow("refresh request") << 1;
+    QTest::newRow("receiver destroyed") << 2;
+    QTest::newRow("gateway cancelled") << 3;
+}
+
+void FooyinTrackTests::withdrawnWriteTimeoutReleasesQueue()
+{
+    QFETCH(int, withdrawal);
+    LibraryBoundary library;
+    library.residents = {residentWithUserEdits(704)};
+    library.makeWriteAvailable();
+    library.makeWriteAvailable();
+    BandcampLibraryGateway gateway{library.api};
+    auto receiver = std::make_unique<QObject>();
+    QObject nextReceiver;
+    int callbacks     = 0;
+    int nextCallbacks = 0;
+    FooyinTrackCommitOutcome outcome;
+    FooyinTrackCommitOutcome nextOutcome;
+    LogCapture capture{u"fy.bandcamp.tracks.warning=true"_s};
+    const auto completion = [&](FooyinTrackCommitOutcome value) {
+        outcome = std::move(value);
+        ++callbacks;
+    };
+    quint64 token = 0;
+    if(withdrawal == 1 || withdrawal == 3) {
+        token = gateway.refreshReleaseTransport({resolvedTransport(memberTrack(42, OtherSignedStream))}, receiver.get(),
+                                                {.trackId = 42}, completion, 150);
+    }
+    else {
+        token = gateway.commit({memberTrack()}, receiver.get(), {.trackId = 42}, completion, 150);
+    }
+    QTRY_COMPARE(library.writeCalls, 1);
+    QPointer<QFutureWatcherBase> firstWatcher = gateway.findChild<QFutureWatcherBase*>();
+    QVERIFY(firstWatcher);
+    if(withdrawal == 2) {
+        receiver.reset();
+    }
+    else if(withdrawal == 3) {
+        gateway.cancel();
+    }
+    else {
+        gateway.cancelRequest(token);
+    }
+    QCOMPARE(library.cancelCalls, 1);
+    if(withdrawal != 3) {
+        submit(gateway, {memberTrack(42, OtherSignedStream)}, &nextReceiver, [&](FooyinTrackCommitOutcome value) {
+            nextOutcome = std::move(value);
+            ++nextCallbacks;
+        });
+        QTRY_COMPARE(library.writeCalls, 2);
+    }
+    QTRY_VERIFY(!firstWatcher);
+    QCOMPARE(library.cancelCalls, 2);
+    if(withdrawal == 1 || withdrawal == 3) {
+        QTRY_COMPARE(callbacks, 1);
+        QCOMPARE(std::get<FooyinTrackCommitFailure>(outcome).code, FooyinTrackCommitErrorCode::Cancelled);
+    }
+    else {
+        QCOMPARE(callbacks, 0);
+    }
+    library.finishWrite(0, {Fooyin::WriteState::Completed, 1, 0});
+    if(withdrawal != 3) {
+        library.finishWrite(1, {Fooyin::WriteState::Completed, 1, 0});
+        QTRY_COMPARE(nextCallbacks, 1);
+        QVERIFY(std::holds_alternative<FooyinTrackCommitSuccess>(nextOutcome));
+    }
+    QTest::qWait(10);
+    QCOMPARE(callbacks, (withdrawal == 1 || withdrawal == 3) ? 1 : 0);
+    for(const CapturedLog& log : capturedLogsSnapshot()) {
+        QVERIFY(log.type != QtWarningMsg);
+    }
+}
+
+void FooyinTrackTests::timeoutDuringHostWriteEntryCancelsReturnedRequest()
+{
+    LibraryBoundary library;
+    library.residents = {residentWithUserEdits(704)};
+    library.makeWriteAvailable();
+    library.makeWriteAvailable();
+    library.writeHook = [&library]() {
+        if(library.writeCalls == 1) {
+            QTest::qWait(50);
+        }
+    };
+    BandcampLibraryGateway gateway{library.api};
+    QObject receiver;
+    int timeoutCallbacks = 0;
+    int nextCallbacks    = 0;
+    FooyinTrackCommitOutcome timeoutOutcome;
+    FooyinTrackCommitOutcome nextOutcome;
+    submit(
+        gateway, {memberTrack()}, &receiver,
+        [&](FooyinTrackCommitOutcome value) {
+            timeoutOutcome = std::move(value);
+            ++timeoutCallbacks;
+        },
+        10);
+    submit(gateway, {memberTrack(42, OtherSignedStream)}, &receiver, [&](FooyinTrackCommitOutcome value) {
+        nextOutcome = std::move(value);
+        ++nextCallbacks;
+    });
+
+    QTRY_COMPARE(library.writeCalls, 2);
+    QTRY_COMPARE(library.cancelCalls, 1);
+    QTRY_COMPARE(timeoutCallbacks, 1);
+    QCOMPARE(std::get<FooyinTrackCommitFailure>(timeoutOutcome).code, FooyinTrackCommitErrorCode::PersistenceFailed);
+    library.finishWrite(0, {Fooyin::WriteState::Completed, 1, 0});
+    library.finishWrite(1, {Fooyin::WriteState::Completed, 1, 0});
+    QTRY_COMPARE(nextCallbacks, 1);
+    QVERIFY(std::holds_alternative<FooyinTrackCommitSuccess>(nextOutcome));
+    QCOMPARE(timeoutCallbacks, 1);
 }
 
 void FooyinTrackTests::activeDeadlineIncludesSnapshotWork()
