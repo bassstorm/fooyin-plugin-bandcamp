@@ -128,23 +128,6 @@ private:
         }
     };
 
-    struct RefreshEvaluation
-    {
-        qsizetype evaluated{0};
-        qsizetype skippedMissing{0};
-        qsizetype skippedExpired{0};
-        qsizetype skippedOlder{0};
-        qsizetype unchanged{0};
-    };
-    struct WritePlan
-    {
-        Fooyin::TrackList output;
-        Fooyin::TrackList writeTargets;
-        qsizetype newIdentityCount{0};
-        std::optional<RefreshEvaluation> refreshEvaluation;
-    };
-    using WritePlanOutcome = std::variant<WritePlan, FooyinTrackCommitFailure>;
-
     struct ActiveCommit
     {
         CommitRequest request;
@@ -163,16 +146,6 @@ private:
     void start(const CommitRequest& request);
     [[nodiscard]] std::optional<QHash<qint64, Fooyin::Track>>
     resolveResidents(const CommitRequest& request, quint64 token, const QSet<qint64>& requestedIds);
-    [[nodiscard]] WritePlanOutcome planImport(const QList<BandcampImportTrack>& incoming,
-                                              const std::shared_ptr<Fooyin::TrackMetadataStore>& metadataStore,
-                                              const QHash<qint64, Fooyin::Track>& residents,
-                                              const CorrelationContext& correlation) const;
-    [[nodiscard]] WritePlanOutcome planRefreshRelease(const QList<BandcampResolvedTransport>& transports,
-                                                      const QHash<qint64, Fooyin::Track>& residents,
-                                                      const CorrelationContext& correlation) const;
-    [[nodiscard]] WritePlanOutcome planStreamProperties(const StreamPropertiesWork& work,
-                                                        const QHash<qint64, Fooyin::Track>& residents,
-                                                        const CorrelationContext& correlation) const;
     void beginWrite(quint64 token, const CommitRequest& request);
     void onWriteFinished(quint64 token);
     void onTimeout(quint64 token);
@@ -182,8 +155,6 @@ private:
     void abandonActive();
     void deliver(QObject* context, Completion completion, FooyinTrackCommitOutcome outcome,
                  const CorrelationContext& correlation) const;
-    void traceTransportChange(const CorrelationContext& context, const Fooyin::Track& previous,
-                              const Fooyin::Track& updated) const;
     void logFailure(const CorrelationContext& context, const FooyinTrackCommitFailure& failure) const;
 
     FooyinLibraryApi m_api;

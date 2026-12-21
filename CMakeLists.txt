@@ -79,6 +79,8 @@ add_library(bandcamp_fooyin STATIC
     src/bandcampfooyintrack.h
     src/bandcamplibrarygateway.cpp
     src/bandcamplibrarygateway.h
+    src/bandcamptrackwriteplanner.cpp
+    src/bandcamptrackwriteplanner_p.h
     src/bandcampimportcontroller.cpp
     src/bandcampimportcontroller.h
     src/bandcampimportpipeline.cpp

@@ -2,6 +2,7 @@
 
 #include "bandcamplogging.h"
 #include "bandcamptrackuri.h"
+#include "bandcamptrackwriteplanner_p.h"
 
 #include <core/playlist/playlist.h>
 #include <core/playlist/playlisthandler.h>
@@ -21,11 +22,6 @@ using namespace Qt::StringLiterals;
 
 namespace Fooyin::Bandcamp {
 namespace {
-QString trackProperty(const Fooyin::Track& track, const QString& name)
-{
-    return track.extraProperties().value(name);
-}
-
 QString errorCodeName(FooyinTrackCommitErrorCode code)
 {
     switch(code) {
@@ -59,60 +55,13 @@ void cancelPhysicalWrite(std::function<void()> cancelWrite)
     }
 }
 
-Fooyin::Track mergeTransport(Fooyin::Track target, const Fooyin::Track& incoming)
-{
-    for(const QString& property :
-        {QString::fromLatin1(StreamProviderProperty), QString::fromLatin1(BandcampSourceUrlProperty),
-         QString::fromLatin1(BandcampStreamUrlProperty), QString::fromLatin1(BandcampExpiresAtProperty)}) {
-        target.setExtraProperty(property, trackProperty(incoming, property));
-    }
-    return target;
-}
-
-QStringList changedTransportProperties(const Fooyin::Track& previous, const Fooyin::Track& updated)
-{
-    QStringList changed;
-    for(const QString& property :
-        {QString::fromLatin1(StreamProviderProperty), QString::fromLatin1(BandcampSourceUrlProperty),
-         QString::fromLatin1(BandcampStreamUrlProperty), QString::fromLatin1(BandcampExpiresAtProperty)}) {
-        if(trackProperty(previous, property) != trackProperty(updated, property)) {
-            changed.append(property);
-        }
-    }
-    return changed;
-}
-
-QStringList changedStreamProperties(const Fooyin::Track& previous, const Fooyin::Track& updated)
-{
-    QStringList changed;
-    if(previous.codec() != updated.codec()) {
-        changed.append(QStringLiteral("codec"));
-    }
-    if(previous.encoding() != updated.encoding()) {
-        changed.append(QStringLiteral("encoding"));
-    }
-    if(previous.sampleRate() != updated.sampleRate()) {
-        changed.append(QStringLiteral("sample_rate"));
-    }
-    if(previous.channels() != updated.channels()) {
-        changed.append(QStringLiteral("channels"));
-    }
-    if(previous.bitDepth() != updated.bitDepth()) {
-        changed.append(QStringLiteral("bit_depth"));
-    }
-    if(previous.bitrate() != updated.bitrate()) {
-        changed.append(QStringLiteral("bitrate"));
-    }
-    return changed;
-}
-
 void logStreamPropertyChange(const CorrelationContext& context, const Fooyin::Track& previous,
                              const Fooyin::Track& updated)
 {
     if(!BANDCAMP_TRACKS().isDebugEnabled()) {
         return;
     }
-    const QStringList changed = changedStreamProperties(previous, updated);
+    const QStringList changed = Private::changedStreamProperties(previous, updated);
     if(changed.isEmpty()) {
         return;
     }
@@ -131,6 +80,31 @@ void logStreamPropertyChange(const CorrelationContext& context, const Fooyin::Tr
          DiagnosticField::number(QStringLiteral("new_bit_depth"), updated.bitDepth()),
          DiagnosticField::number(QStringLiteral("old_bitrate"), previous.bitrate()),
          DiagnosticField::number(QStringLiteral("new_bitrate"), updated.bitrate())});
+}
+
+void traceTransportChange(const CorrelationContext& context, const Fooyin::Track& previous,
+                          const Fooyin::Track& updated)
+{
+    if(!BANDCAMP_TRACE_TRACKS().isDebugEnabled()) {
+        return;
+    }
+    const QStringList changed = Private::changedTransportProperties(previous, updated);
+    if(changed.isEmpty()) {
+        return;
+    }
+
+    qCDebug(BANDCAMP_TRACE_TRACKS).noquote() << formatTraceEvent(
+        context, QStringLiteral("transport_updated"),
+        {DiagnosticField::text(QStringLiteral("properties"), changed.join(u","_s)),
+         DiagnosticField::text(QStringLiteral("reason"), QStringLiteral("transport-only resident snapshot merge")),
+         DiagnosticField::url(QStringLiteral("old_source_url"),
+                              QUrl{previous.extraProperties().value(BandcampSourceUrlProperty)}),
+         DiagnosticField::url(QStringLiteral("new_source_url"),
+                              QUrl{updated.extraProperties().value(BandcampSourceUrlProperty)}),
+         DiagnosticField::text(QStringLiteral("old_expiry_ms"),
+                               previous.extraProperties().value(BandcampExpiresAtProperty)),
+         DiagnosticField::text(QStringLiteral("new_expiry_ms"),
+                               updated.extraProperties().value(BandcampExpiresAtProperty))});
 }
 
 } // namespace
@@ -464,10 +438,13 @@ void BandcampLibraryGateway::start(const CommitRequest& request)
         },
         request.work);
 
+    const QPointer<BandcampLibraryGateway> guard{this};
     auto residents = resolveResidents(request, token, requestedIds);
+    if(!guard) {
+        return;
+    }
     if(!residents) {
-        const QPointer<BandcampLibraryGateway> guard{this};
-        if(!guard || !m_active || m_active->request.token != token) {
+        if(!m_active || m_active->request.token != token) {
             return;
         }
         if(m_active && m_active->withdrawn) {
@@ -477,7 +454,6 @@ void BandcampLibraryGateway::start(const CommitRequest& request)
         return;
     }
 
-    const QPointer<BandcampLibraryGateway> guard{this};
     const auto readMetadataStore                              = m_api.metadataStore;
     std::shared_ptr<Fooyin::TrackMetadataStore> metadataStore = readMetadataStore();
     if(!guard || !m_active || m_active->request.token != token) {
@@ -489,17 +465,27 @@ void BandcampLibraryGateway::start(const CommitRequest& request)
         return;
     }
 
-    WritePlanOutcome plan = std::visit(
-        [this, &residents, &metadataStore, &request](const auto& work) -> WritePlanOutcome {
+    using WritePlanOutcome = std::variant<Private::WritePlan, FooyinTrackCommitFailure>;
+    WritePlanOutcome plan  = std::visit(
+        [&residents, &metadataStore](const auto& work) -> WritePlanOutcome {
             using Work = std::decay_t<decltype(work)>;
             if constexpr(std::is_same_v<Work, ImportWork>) {
-                return planImport(work.incoming, metadataStore, *residents, request.correlation);
+                return Private::planImport(work.incoming, metadataStore, *residents,
+                                            BANDCAMP_TRACE_TRACKS().isDebugEnabled()
+                                                || BANDCAMP_TRACKS().isDebugEnabled());
             }
             if constexpr(std::is_same_v<Work, RefreshReleaseWork>) {
-                return planRefreshRelease(work.transports, *residents, request.correlation);
+                return Private::planRefreshRelease(work.transports, *residents, QDateTime::currentMSecsSinceEpoch(),
+                                                    BANDCAMP_TRACE_TRACKS().isDebugEnabled());
             }
             if constexpr(std::is_same_v<Work, StreamPropertiesWork>) {
-                return planStreamProperties(work, *residents, request.correlation);
+                auto result = Private::planStreamProperties(work.trackId, work.properties, *residents,
+                                                             BANDCAMP_TRACKS().isDebugEnabled());
+                if(!result) {
+                    return failure(FooyinTrackCommitErrorCode::MissingResident, work.trackId,
+                                    QStringLiteral("The selected identity no longer has a resident track."));
+                }
+                return std::move(*result);
             }
         },
         request.work);
@@ -508,13 +494,22 @@ void BandcampLibraryGateway::start(const CommitRequest& request)
         return;
     }
 
-    WritePlan writePlan        = std::get<WritePlan>(std::move(plan));
+    Private::WritePlan writePlan = std::get<Private::WritePlan>(std::move(plan));
+    for(const Private::WritePlanChange& change : std::as_const(writePlan.changes)) {
+        const CorrelationContext trackCorrelation = request.correlation.withTrack(change.trackId);
+        if(!std::holds_alternative<StreamPropertiesWork>(request.work)) {
+            traceTransportChange(trackCorrelation, change.previous, change.updated);
+        }
+        if(!std::holds_alternative<RefreshReleaseWork>(request.work)) {
+            logStreamPropertyChange(trackCorrelation, change.previous, change.updated);
+        }
+    }
     m_active->output           = std::move(writePlan.output);
     m_active->writeTargets     = std::move(writePlan.writeTargets);
     m_active->newIdentityCount = writePlan.newIdentityCount;
 
     if(writePlan.refreshEvaluation && BANDCAMP_TRACE_TRACKS().isDebugEnabled()) {
-        const RefreshEvaluation& evaluation = *writePlan.refreshEvaluation;
+        const Private::RefreshEvaluation& evaluation = *writePlan.refreshEvaluation;
         qCDebug(BANDCAMP_TRACE_TRACKS).noquote() << formatTraceEvent(
             request.correlation, QStringLiteral("release_transport_batch_evaluated"),
             {DiagnosticField::number(QStringLiteral("evaluated"), static_cast<qint64>(evaluation.evaluated)),
@@ -616,131 +611,6 @@ BandcampLibraryGateway::resolveResidents(const CommitRequest& request, quint64 t
     }
 
     return residents;
-}
-
-BandcampLibraryGateway::WritePlanOutcome BandcampLibraryGateway::planImport(
-    const QList<BandcampImportTrack>& incoming, const std::shared_ptr<Fooyin::TrackMetadataStore>& metadataStore,
-    const QHash<qint64, Fooyin::Track>& residents, const CorrelationContext& correlation) const
-{
-    WritePlan plan;
-    plan.output.reserve(incoming.size());
-    plan.writeTargets.reserve(incoming.size());
-    QSet<int> writeTargetIds;
-    QSet<qint64> newIdentityIds;
-    QSet<qint64> loggedTrackIds;
-
-    for(const BandcampImportTrack& imported : incoming) {
-        const qint64 id                   = imported.resolved.track.id;
-        const Fooyin::Track incomingTrack = makeFooyinImportTrack(imported, metadataStore);
-        const auto resident               = residents.constFind(id);
-        const Fooyin::Track previous      = resident == residents.cend() ? incomingTrack : resident.value();
-        Fooyin::Track updated             = mergeTransport(previous, incomingTrack);
-        applyBandcampStreamProperties(updated, imported.streamProperties);
-
-        if(previous.id() <= 0) {
-            if(updated.hash().isEmpty()) {
-                updated.generateHash();
-            }
-            newIdentityIds.insert(id);
-        }
-
-        if(resident != residents.cend() && previous.id() > 0
-           && (!changedTransportProperties(previous, updated).isEmpty()
-               || !changedStreamProperties(previous, updated).isEmpty())
-           && !writeTargetIds.contains(previous.id())) {
-            writeTargetIds.insert(previous.id());
-            plan.writeTargets.push_back(updated);
-        }
-
-        if(resident != residents.cend() && !loggedTrackIds.contains(id)) {
-            loggedTrackIds.insert(id);
-            CorrelationContext trackCorrelation = correlation.withTrack(id);
-            traceTransportChange(trackCorrelation, previous, updated);
-            logStreamPropertyChange(trackCorrelation, previous, updated);
-        }
-        plan.output.push_back(std::move(updated));
-    }
-
-    plan.newIdentityCount = static_cast<qsizetype>(newIdentityIds.size());
-    return plan;
-}
-
-BandcampLibraryGateway::WritePlanOutcome
-BandcampLibraryGateway::planRefreshRelease(const QList<BandcampResolvedTransport>& transports,
-                                           const QHash<qint64, Fooyin::Track>& residents,
-                                           const CorrelationContext& correlation) const
-{
-    WritePlan plan;
-    plan.output.reserve(transports.size());
-    plan.writeTargets.reserve(transports.size());
-    QSet<int> writeTargetIds;
-    RefreshEvaluation evaluation;
-    evaluation.evaluated     = transports.size();
-    const qint64 commitNowMs = QDateTime::currentMSecsSinceEpoch();
-    QSet<qint64> loggedTrackIds;
-
-    for(const BandcampResolvedTransport& transport : transports) {
-        const auto resident = residents.constFind(transport.trackId);
-        if(resident == residents.cend() || resident->id() <= 0) {
-            ++evaluation.skippedMissing;
-            continue;
-        }
-        if(transport.expiryMs <= commitNowMs) {
-            ++evaluation.skippedExpired;
-            continue;
-        }
-        const auto persisted = readBandcampPersistedTransport(resident.value(), transport.trackId);
-        if(const auto* current = std::get_if<BandcampPersistedTransport>(&persisted)) {
-            if(current->expiry.state == BandcampExpiryState::Valid
-               && current->expiry.milliseconds > transport.expiryMs) {
-                ++evaluation.skippedOlder;
-                continue;
-            }
-        }
-
-        Fooyin::Track incoming;
-        setBandcampTransport(incoming, transport);
-        const Fooyin::Track previous = resident.value();
-        Fooyin::Track updated        = mergeTransport(previous, incoming);
-        if(changedTransportProperties(previous, updated).isEmpty()) {
-            ++evaluation.unchanged;
-        }
-        else if(!writeTargetIds.contains(previous.id())) {
-            writeTargetIds.insert(previous.id());
-            plan.writeTargets.push_back(updated);
-            plan.output.push_back(updated);
-        }
-        if(!loggedTrackIds.contains(transport.trackId)) {
-            loggedTrackIds.insert(transport.trackId);
-            traceTransportChange(correlation.withTrack(transport.trackId), previous, updated);
-        }
-    }
-
-    plan.refreshEvaluation = evaluation;
-    return plan;
-}
-
-BandcampLibraryGateway::WritePlanOutcome
-BandcampLibraryGateway::planStreamProperties(const StreamPropertiesWork& work,
-                                             const QHash<qint64, Fooyin::Track>& residents,
-                                             const CorrelationContext& correlation) const
-{
-    const auto resident = residents.constFind(work.trackId);
-    if(resident == residents.cend() || resident->id() <= 0) {
-        return failure(FooyinTrackCommitErrorCode::MissingResident, work.trackId,
-                       QStringLiteral("The selected identity no longer has a resident track."));
-    }
-
-    WritePlan plan;
-    const Fooyin::Track previous = resident.value();
-    Fooyin::Track updated        = previous;
-    applyBandcampStreamProperties(updated, work.properties);
-    logStreamPropertyChange(correlation.withTrack(work.trackId), previous, updated);
-    if(!changedStreamProperties(previous, updated).isEmpty()) {
-        plan.writeTargets.push_back(updated);
-    }
-    plan.output.push_back(std::move(updated));
-    return plan;
 }
 
 void BandcampLibraryGateway::beginWrite(quint64 token, const CommitRequest& request)
@@ -963,29 +833,6 @@ void BandcampLibraryGateway::deliver(QObject* context, Completion completion, Fo
         qCWarning(BANDCAMP_TRACKS).noquote()
             << formatTraceEvent(correlation, QStringLiteral("track_completion_dispatch_failed"), {});
     }
-}
-
-void BandcampLibraryGateway::traceTransportChange(const CorrelationContext& context, const Fooyin::Track& previous,
-                                                  const Fooyin::Track& updated) const
-{
-    if(!BANDCAMP_TRACE_TRACKS().isDebugEnabled()) {
-        return;
-    }
-    const QStringList changed = changedTransportProperties(previous, updated);
-    if(changed.isEmpty()) {
-        return;
-    }
-
-    qCDebug(BANDCAMP_TRACE_TRACKS).noquote() << formatTraceEvent(
-        context, QStringLiteral("transport_updated"),
-        {DiagnosticField::text(QStringLiteral("properties"), changed.join(u","_s)),
-         DiagnosticField::text(QStringLiteral("reason"), QStringLiteral("transport-only resident snapshot merge")),
-         DiagnosticField::url(QStringLiteral("old_source_url"),
-                              QUrl{trackProperty(previous, BandcampSourceUrlProperty)}),
-         DiagnosticField::url(QStringLiteral("new_source_url"),
-                              QUrl{trackProperty(updated, BandcampSourceUrlProperty)}),
-         DiagnosticField::text(QStringLiteral("old_expiry_ms"), trackProperty(previous, BandcampExpiresAtProperty)),
-         DiagnosticField::text(QStringLiteral("new_expiry_ms"), trackProperty(updated, BandcampExpiresAtProperty))});
 }
 
 void BandcampLibraryGateway::logFailure(const CorrelationContext& context, const FooyinTrackCommitFailure& error) const

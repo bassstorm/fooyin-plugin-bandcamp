@@ -11,6 +11,7 @@ add_executable(bandcamp_deterministic_tests
     bandcamporchestratortests.cpp
     bandcampresolutionservicetests.cpp
     bandcampfooyintracktests.cpp
+    bandcamptrackwriteplannertests.cpp
     bandcampimportpipelinetests.cpp
     bandcamprefreshcontrollertests.cpp
     bandcampplaybacktests.cpp

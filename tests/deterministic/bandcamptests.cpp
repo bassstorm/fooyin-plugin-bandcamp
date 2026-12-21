@@ -348,6 +348,7 @@ int runServiceTests(int argc, char** argv);
 int runOrchestratorTests(int argc, char** argv);
 int runParserTests(int argc, char** argv);
 int runFooyinTrackTests(int argc, char** argv);
+int runTrackWritePlannerTests(int argc, char** argv);
 int runRefreshTests(int argc, char** argv);
 int runPlaybackTests(int argc, char** argv);
 int runPrefetchControllerTests(int argc, char** argv);
@@ -376,6 +377,9 @@ int main(int argc, char** argv)
         }
         if(qstrcmp(argv[1], "--fooyin-track-tests") == 0) {
             return runFooyinTrackTests(argc - 1, argv + 1);
+        }
+        if(qstrcmp(argv[1], "--write-planner-tests") == 0) {
+            return runTrackWritePlannerTests(argc - 1, argv + 1);
         }
         if(qstrcmp(argv[1], "--refresh-tests") == 0) {
             return runRefreshTests(argc - 1, argv + 1);
@@ -407,6 +411,7 @@ int main(int argc, char** argv)
     status |= runOrchestratorTests(argc, argv);
     status |= runServiceTests(argc, argv);
     status |= runFooyinTrackTests(argc, argv);
+    status |= runTrackWritePlannerTests(argc, argv);
     status |= runRefreshTests(argc, argv);
     status |= runPlaybackTests(argc, argv);
     status |= runPrefetchControllerTests(argc, argv);
