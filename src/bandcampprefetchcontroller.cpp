@@ -137,7 +137,6 @@ void BandcampPrefetchController::fireDebounce()
     }
     const BandcampSettings settings = m_settingsLoader ? m_settingsLoader() : BandcampSettings{};
     OperationOptions options        = makeOperationOptions(settings);
-    options.maxAttempts             = 1;
     if(!gatesAllowStart(settings)) {
         return;
     }

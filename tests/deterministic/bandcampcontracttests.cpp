@@ -88,27 +88,14 @@ void ContractTests::clampsOperationOptions()
     // A single attempt must be able to finish before the transport gives up on its own.
     static_assert(ClientTransferTimeoutMs > MaxAttemptTimeoutMs);
 
-    const auto low = clampOperationOptions(OperationOptions{.parallelism = 0, .attemptTimeoutMs = 1});
+    const auto low = clampOperationOptions(OperationOptions{.parallelism = 0});
     QCOMPARE(low.parallelism, MinParallelism);
-    QCOMPARE(low.attemptTimeoutMs, MinAttemptTimeoutMs);
 
-    const auto high = clampOperationOptions(OperationOptions{.parallelism = 999, .attemptTimeoutMs = 999999});
+    const auto high = clampOperationOptions(OperationOptions{.parallelism = 999});
     QCOMPARE(high.parallelism, MaxParallelism);
-    QCOMPARE(high.attemptTimeoutMs, MaxAttemptTimeoutMs);
 
     const auto inRange = clampOperationOptions(OperationOptions{});
     QCOMPARE(inRange.parallelism, DefaultParallelism);
-    QCOMPARE(inRange.attemptTimeoutMs, DefaultAttemptTimeoutMs);
-    QCOMPARE(inRange.maxAttempts, DefaultAttemptsPerPage);
-    QCOMPARE(inRange.attemptCooldownMs, DefaultAttemptCooldownMs);
-
-    const auto attemptsLow = clampOperationOptions(OperationOptions{.maxAttempts = 0, .attemptCooldownMs = -1});
-    QCOMPARE(attemptsLow.maxAttempts, MinAttemptsPerPage);
-    QCOMPARE(attemptsLow.attemptCooldownMs, MinAttemptCooldownMs);
-
-    const auto attemptsHigh = clampOperationOptions(OperationOptions{.maxAttempts = 99, .attemptCooldownMs = 999999});
-    QCOMPARE(attemptsHigh.maxAttempts, MaxAttemptsPerPage);
-    QCOMPARE(attemptsHigh.attemptCooldownMs, MaxAttemptCooldownMs);
 }
 
 void ContractTests::correlationContextIsImmutable()

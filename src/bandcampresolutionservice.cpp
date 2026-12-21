@@ -1,6 +1,7 @@
 #include "bandcampresolutionservice.h"
 
 #include "bandcamplogging.h"
+#include "bandcamppageloads_p.h"
 
 #include <QNetworkAccessManager>
 #include <QPointer>
@@ -24,17 +25,17 @@ public:
     using FinishedHandler = std::function<void(const BandcampOperationSummary&)>;
     using QuietHandler    = std::function<void()>;
 
-    BandcampOperation(QNetworkAccessManager* network, std::shared_ptr<BandcampWorkflowSlots> workflowSlots,
-                      BandcampOperationId id, const QList<BandcampPageUrl>& pages, OperationOptions options,
-                      BandcampPageParser releaseParser, BandcampListingParser listingParser,
-                      ResultHandler resultHandler, ProgressHandler progressHandler, FinishedHandler finishedHandler,
-                      QuietHandler quietHandler, QObject* parent)
+    BandcampOperation(QNetworkAccessManager* network, BandcampPageLoads* pageLoads,
+                      std::shared_ptr<BandcampWorkflowSlots> workflowSlots, BandcampOperationId id,
+                      const QList<BandcampPageUrl>& pages, OperationOptions options,
+                      BandcampListingParser listingParser, ResultHandler resultHandler, ProgressHandler progressHandler,
+                      FinishedHandler finishedHandler, QuietHandler quietHandler, QObject* parent)
         : QObject{parent}
         , m_network{network}
+        , m_pageLoads{pageLoads}
         , m_workflowSlots{std::move(workflowSlots)}
         , m_id{id}
         , m_options{options}
-        , m_releaseParser{std::move(releaseParser)}
         , m_listingParser{std::move(listingParser)}
         , m_orchestrator{pages, m_options.discographyOrder}
         , m_resultHandler{std::move(resultHandler)}
@@ -121,9 +122,7 @@ private:
             = new BandcampListingResolver{m_network,
                                           id,
                                           url,
-                                          m_options.attemptTimeoutMs,
-                                          m_options.maxAttempts,
-                                          m_options.attemptCooldownMs,
+                                          m_pageLoads->policy(),
                                           m_listingParser,
                                           m_workflowSlots,
                                           [this, input = m_activeDiscoveryInput](BandcampListingParseOutcome outcome) {
@@ -231,8 +230,8 @@ private:
         if(m_resolver) {
             return;
         }
-        m_resolver = new BandcampReleaseResolver{
-            m_network, m_id, m_orchestrator.requests(), m_options, m_releaseParser, m_workflowSlots, this};
+        m_resolver
+            = new BandcampReleaseResolver{m_pageLoads, m_orchestrator.requests(), m_options, m_workflowSlots, this};
         QObject::connect(m_resolver, &BandcampReleaseResolver::keyedOutcomeReady, this,
                          [this](const QString& key, const BandcampResolutionOutcome& outcome) {
                              const QString keyCopy                       = key;
@@ -343,10 +342,10 @@ private:
     }
 
     QPointer<QNetworkAccessManager> m_network;
+    BandcampPageLoads* m_pageLoads;
     std::shared_ptr<BandcampWorkflowSlots> m_workflowSlots;
     BandcampOperationId m_id{0};
     OperationOptions m_options;
-    BandcampPageParser m_releaseParser;
     BandcampListingParser m_listingParser;
     BandcampOrchestrator m_orchestrator;
     BandcampReleaseResolver* m_resolver{nullptr};
@@ -374,9 +373,10 @@ private:
 struct BandcampResolutionService::Impl
 {
     BandcampResolutionService* owner{nullptr};
-    QNetworkAccessManager* network{nullptr};
+    QPointer<QNetworkAccessManager> network;
     BandcampResolutionServiceDependencies dependencies;
     std::shared_ptr<BandcampWorkflowSlots> workflowSlots{std::make_shared<BandcampWorkflowSlots>()};
+    BandcampPageLoads* pageLoads{nullptr};
     QHash<BandcampOperationId, BandcampOperation*> operations;
     BandcampOperationId nextOperationId{1};
 
@@ -398,6 +398,13 @@ struct BandcampResolutionService::Impl
                 return parseDiscographyPage(body, url, std::move(context), stop);
             };
         }
+        if(!dependencies.attemptPolicy) {
+            dependencies.attemptPolicy = []() {
+                return BandcampAttemptPolicy{};
+            };
+        }
+        pageLoads = new BandcampPageLoads{network, workflowSlots, dependencies.parseReleasePage,
+                                          dependencies.attemptPolicy, owner};
     }
 
     BandcampSubmission submit(const QList<BandcampPageUrl>& pages, OperationOptions options)
@@ -421,11 +428,11 @@ struct BandcampResolutionService::Impl
         const BandcampOperationId id = nextOperationId++;
         const QPointer<BandcampResolutionService> guard{owner};
         auto* operation = new BandcampOperation{network,
+                                                pageLoads,
                                                 workflowSlots,
                                                 id,
                                                 pages,
                                                 clampOperationOptions(options),
-                                                dependencies.parseReleasePage,
                                                 dependencies.parseDiscographyPage,
                                                 [guard](const BandcampScopeResult& result) {
                                                     if(guard) {

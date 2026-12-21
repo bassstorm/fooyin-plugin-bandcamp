@@ -1,5 +1,7 @@
 #include "bandcampattemptsupervisor.h"
 
+#include <algorithm>
+
 namespace Fooyin::Bandcamp {
 BandcampAttemptSupervisor::BandcampAttemptSupervisor(BandcampAttemptPolicy policy, QObject* parent)
     : QObject{parent}
@@ -8,6 +10,7 @@ BandcampAttemptSupervisor::BandcampAttemptSupervisor(BandcampAttemptPolicy polic
     m_deadline.setSingleShot(true);
     QObject::connect(&m_deadline, &QTimer::timeout, this, &BandcampAttemptSupervisor::attemptTimedOut);
     m_cooldown.setSingleShot(true);
+    m_cooldown.setTimerType(Qt::PreciseTimer);
     QObject::connect(&m_cooldown, &QTimer::timeout, this, [this]() {
         m_retryPending = false;
         emit retryReady();
@@ -70,15 +73,28 @@ int BandcampAttemptSupervisor::maxAttempts() const
 
 int BandcampAttemptSupervisor::cooldownMs() const
 {
-    return m_policy.cooldownMs;
+    return m_retryPending ? m_retryDelayMs : m_policy.cooldownMs;
 }
 
-void BandcampAttemptSupervisor::beginRetry()
+std::optional<int> BandcampAttemptSupervisor::retryDelay(const BandcampFetchFailure& failure) const
+{
+    qint64 delay = m_policy.cooldownMs;
+    if((failure.httpStatus == 429 || failure.httpStatus == 503) && failure.retryAfterMs) {
+        delay = std::max(delay, *failure.retryAfterMs);
+    }
+    if(delay > MaxAttemptCooldownMs) {
+        return std::nullopt;
+    }
+    return static_cast<int>(delay);
+}
+
+void BandcampAttemptSupervisor::beginRetry(int delayMs)
 {
     --m_retriesLeft;
     m_deadline.stop();
     m_retryPending = true;
-    m_cooldown.start(m_policy.cooldownMs);
+    m_retryDelayMs = delayMs < 0 ? m_policy.cooldownMs : delayMs;
+    m_cooldown.start(m_retryDelayMs);
 }
 
 void BandcampAttemptSupervisor::stop()

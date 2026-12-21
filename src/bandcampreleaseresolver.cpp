@@ -1,38 +1,36 @@
 #include "bandcampreleaseresolver.h"
 
 #include "bandcampassembly.h"
-#include "bandcampattemptsupervisor.h"
-#include "bandcampclient.h"
 #include "bandcampdiagnostics.h"
 #include "bandcamplogging.h"
+#include "bandcamppageloads_p.h"
 #include "bandcamppostprocessor.h"
+#include "bandcampworkerdelivery_p.h"
 
 #include <QElapsedTimer>
-#include <QHash>
 #include <QMetaObject>
-#include <QNetworkAccessManager>
 #include <QPointer>
 #include <QRunnable>
-#include <QSet>
 #include <QThreadPool>
 #include <QTimer>
 
-#include <algorithm>
 #include <atomic>
+#include <functional>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
 namespace Fooyin::Bandcamp {
 namespace {
-ResolutionError parentFailure(const ResolutionError& cause, const QUrl& parentUrl, qint64 trackId,
-                              ResolutionStage stage)
+ResolutionError parentFailure(const ResolutionError& cause, const QUrl& parentUrl, qint64 trackId)
 {
+    const ResolutionStage stage
+        = cause.stage == ResolutionStage::Parse ? ResolutionStage::Parse : ResolutionStage::Acquire;
     return makeResolutionError(ResolutionErrorCode::ParentUnavailable, stage, parentUrl, trackId,
                                cause.field.isEmpty() ? QStringLiteral("parent") : cause.field,
                                QStringLiteral("required album parent failed: %1").arg(cause.reason));
 }
 
-// The artist is shown only when it differs from the album artist, or when the track has no album.
 void logAdmittedTrack(const BandcampTrack& track, const QString& albumArtist, bool standalone,
                       const CorrelationContext& context)
 {
@@ -51,35 +49,11 @@ void logAdmittedTrack(const BandcampTrack& track, const QString& albumArtist, bo
     qCDebug(BANDCAMP_TRACKS).noquote() << formatTraceEvent(context, QStringLiteral("admitted"), fields);
 }
 
-void logResolvedAlbum(const BandcampAlbumMetadata& album, qsizetype trackCount, qint64 elapsedMs,
-                      const CorrelationContext& context)
-{
-    qCInfo(BANDCAMP_RESOLVE).noquote() << formatTraceEvent(
-        context, QStringLiteral("release_resolve_completed"),
-        {DiagnosticField::text(QStringLiteral("title"), album.title),
-         DiagnosticField::text(QStringLiteral("artist"), album.artist),
-         DiagnosticField::number(QStringLiteral("tracks"), static_cast<qint64>(trackCount)),
-         DiagnosticField::text(QStringLiteral("releaseDate"), album.releaseDate.toString(Qt::ISODate)),
-         DiagnosticField::url(QStringLiteral("url"), QUrl(album.sourceUrl)),
-         DiagnosticField::number(QStringLiteral("elapsedMs"), elapsedMs)});
-}
-
-void logResolvedTrack(const BandcampTrack& track, qint64 elapsedMs, const CorrelationContext& context)
-{
-    qCInfo(BANDCAMP_RESOLVE).noquote() << formatTraceEvent(
-        context, QStringLiteral("release_resolve_completed"),
-        {DiagnosticField::text(QStringLiteral("title"), track.title),
-         DiagnosticField::text(QStringLiteral("artist"), track.artist),
-         DiagnosticField::text(QStringLiteral("releaseDate"), track.releaseDate.toString(Qt::ISODate)),
-         DiagnosticField::url(QStringLiteral("url"), QUrl(track.sourceUrl)),
-         DiagnosticField::number(QStringLiteral("elapsedMs"), elapsedMs)});
-}
-
 BandcampResolutionOutcome resolveScope(const BandcampPageUrl& page, const ReleaseCandidate& primary,
                                        const ReleaseCandidate* parent, CorrelationContext context,
                                        const std::atomic_bool* stop)
 {
-    if(stop && stop->load(std::memory_order_relaxed)) {
+    if(stop->load(std::memory_order_relaxed)) {
         return ResolutionCancelled{};
     }
     if(page.kind == BandcampPageKind::Album) {
@@ -98,10 +72,10 @@ BandcampResolutionOutcome resolveScope(const BandcampPageUrl& page, const Releas
         }
         AlbumAdmission refined = std::get<ResolutionSuccess<AlbumAdmission>>(std::move(admission)).value;
         postProcessAlbum(refined, stop);
-        if(stop && stop->load(std::memory_order_relaxed)) {
+        if(stop->load(std::memory_order_relaxed)) {
             return ResolutionCancelled{};
         }
-        const CorrelationContext albumContext = context.withAlbum(refined.album.metadata.id);
+        const auto albumContext = context.withAlbum(refined.album.metadata.id);
         for(const BandcampTrack& track : std::as_const(refined.album.tracks)) {
             logAdmittedTrack(track, refined.album.metadata.artist, false, albumContext.withTrack(track.id));
         }
@@ -117,9 +91,6 @@ BandcampResolutionOutcome resolveScope(const BandcampPageUrl& page, const Releas
     if(track->track.id.isUsable()) {
         context.trackId = track->track.id.value;
     }
-
-    // The workflow classified parent evidence and fetched the parent when required, so the parent's presence is the
-    // decision.
     ResolutionOutcome<TrackAdmission> admission = ResolutionCancelled{};
     if(!parent) {
         admission = admitStandaloneTrack(*track, context, stop);
@@ -127,10 +98,9 @@ BandcampResolutionOutcome resolveScope(const BandcampPageUrl& page, const Releas
     else {
         const auto* album = std::get_if<AlbumCandidate>(parent);
         if(!album) {
-            return ResolutionFailure{makeResolutionError(ResolutionErrorCode::ParentUnavailable, ResolutionStage::Parse,
-                                                         context.resourceUrl, track->track.id.value,
-                                                         QStringLiteral("parent.resource"),
-                                                         QStringLiteral("parent response did not identify an album"))};
+            return ResolutionFailure{makeResolutionError(
+                ResolutionErrorCode::ParentUnavailable, ResolutionStage::Parse, context.resourceUrl, context.trackId,
+                QStringLiteral("parent.resource"), QStringLiteral("parent response did not identify an album"))};
         }
         admission = admitAlbumTrack(*track, *album, context, stop);
     }
@@ -142,7 +112,7 @@ BandcampResolutionOutcome resolveScope(const BandcampPageUrl& page, const Releas
     }
     TrackAdmission refined = std::get<ResolutionSuccess<TrackAdmission>>(std::move(admission)).value;
     postProcessTrack(refined, stop);
-    if(stop && stop->load(std::memory_order_relaxed)) {
+    if(stop->load(std::memory_order_relaxed)) {
         return ResolutionCancelled{};
     }
     CorrelationContext resolvedContext = context;
@@ -165,55 +135,51 @@ CorrelationContext releaseRequestContext(const BandcampReleaseRequest& request)
     return request.page.kind == BandcampPageKind::Track ? context.withTrack(request.id) : context.withAlbum(request.id);
 }
 
-enum class WorkflowPhase : quint8
-{
-    Created,
-    FetchingPrimary,
-    ParsingPrimary,
-    FetchingParent,
-    ParsingParent,
-    Resolving
-};
-
 class BandcampReleaseWorkflow : public QObject
 {
 public:
     using OutcomeCallback = std::function<void(const QString&, BandcampResolutionOutcome)>;
     using SettledCallback = std::function<void(const QString&)>;
 
-    BandcampReleaseWorkflow(BandcampClient* client, BandcampOperationId operationId, BandcampReleaseRequest request,
-                            BandcampAttemptPolicy policy, BandcampPageParser parser, OutcomeCallback outcomeCallback,
-                            SettledCallback settledCallback, QObject* parent = nullptr)
+    BandcampReleaseWorkflow(BandcampPageLoads* loads, BandcampReleaseRequest request,
+                            std::shared_ptr<BandcampWorkflowSlots> capacity, OutcomeCallback outcomeCallback,
+                            SettledCallback settledCallback, QObject* parent)
         : QObject{parent}
-        , m_client{client}
-        , m_operationId{operationId}
+        , m_loads{loads}
         , m_request{std::move(request)}
-        , m_attempts{policy, this}
-        , m_parser{std::move(parser)}
+        , m_slots{std::move(capacity)}
         , m_outcomeCallback{std::move(outcomeCallback)}
         , m_settledCallback{std::move(settledCallback)}
+        , m_context{releaseRequestContext(m_request)}
     {
-        m_context = releaseRequestContext(m_request);
-        QObject::connect(&m_attempts, &BandcampAttemptSupervisor::attemptTimedOut, this,
-                         [this]() { onAttemptTimedOut(); });
-        QObject::connect(&m_attempts, &BandcampAttemptSupervisor::retryReady, this,
-                         [this]() { issueFetch(m_currentUrl, m_currentParent); });
+        m_deadline.setSingleShot(true);
+        connect(&m_deadline, &QTimer::timeout, this, [this]() {
+            m_stop->store(true, std::memory_order_relaxed);
+            report(ResolutionFailure{makeResolutionError(
+                       ResolutionErrorCode::Timeout, ResolutionStage::Refine, m_context.resourceUrl, m_context.trackId,
+                       QStringLiteral("resource"), QStringLiteral("scope resolution timed out"))},
+                   true);
+        });
+        connect(m_slots.get(), &BandcampWorkflowSlots::capacityAvailable, this, [this]() {
+            if(!m_reported && m_waiting) {
+                QTimer::singleShot(0, this, [this]() { tryResolve(); });
+            }
+        });
     }
 
     ~BandcampReleaseWorkflow() override
     {
+        m_delivery->stop();
         m_stop->store(true, std::memory_order_relaxed);
-        m_attempts.stop();
-        if(m_attempts.attemptActive() && m_client && m_requestId != 0) {
-            m_client->cancel(m_requestId);
+        if(m_subscription && m_loads) {
+            m_loads->withdraw(m_subscription);
         }
     }
 
     void start()
     {
-        m_started = true;
         m_elapsed.start();
-        fetchPage(m_request.page, false);
+        load(QUrl{m_request.page.url}, false);
     }
 
     void cancel()
@@ -222,215 +188,76 @@ public:
             return;
         }
         m_stop->store(true, std::memory_order_relaxed);
-        const QPointer<BandcampReleaseWorkflow> guard{this};
-        if(m_attempts.attemptActive() && m_client && m_requestId != 0) {
-            m_client->cancel(m_requestId);
+        if(m_subscription && m_loads) {
+            m_loads->withdraw(std::exchange(m_subscription, 0));
         }
-        if(!guard) {
-            return;
-        }
-        if(!report(ResolutionCancelled{}) || !guard) {
-            return;
-        }
-        settleIfIdle();
+        report(ResolutionCancelled{}, false);
     }
 
 private:
-    void fetchPage(const BandcampPageUrl& page, bool parent)
+    void load(const QUrl& url, bool parent)
     {
-        if(m_reported) {
-            return;
-        }
-        m_attempts.resetBudget();
-        issueFetch(QUrl{page.url}, parent);
-    }
-
-    // Each attempt gets its own deadline, so a hung request is abandoned and retried like any other failure.
-    void issueFetch(const QUrl& url, bool parent)
-    {
-        m_currentUrl          = url;
-        m_currentParent       = parent;
         m_context.resourceUrl = url;
-        setPhase(parent ? WorkflowPhase::FetchingParent : WorkflowPhase::FetchingPrimary);
-        const quint64 attempt = m_attempts.issueAttempt();
         const QPointer<BandcampReleaseWorkflow> guard{this};
-        m_requestId = m_client->fetch(
-            url,
-            [guard, attempt](BandcampFetchOutcome outcome) mutable {
+        m_subscription = m_loads->subscribe(
+            url, this, [guard, parent, url](const ReleaseParseOutcome& outcome, const BandcampAttemptPolicy& policy) {
                 if(guard) {
-                    guard->onFetch(attempt, std::move(outcome));
+                    guard->m_subscription = 0;
+                    guard->onPage(parent, url, outcome, policy);
                 }
-            },
-            m_context);
+            });
     }
 
-    // Bumps the attempt id so the callback of the abandoned request is ignored whenever it is delivered.
-    // The request stays outstanding in m_attempts until delivery, so the workflow cannot settle first.
-    void abandonFetch()
-    {
-        const BandcampClient::RequestId hung = m_requestId;
-        m_requestId                          = 0;
-        m_attempts.abandon();
-        if(m_client && hung != 0) {
-            m_client->cancel(hung);
-        }
-    }
-
-    void scheduleRetry(const ResolutionError& error, int httpStatus)
-    {
-        m_attempts.beginRetry();
-        logResolutionRetry(m_context, error, httpStatus, m_attempts);
-    }
-
-    void onFetch(quint64 attempt, BandcampFetchOutcome outcome)
-    {
-        if(!m_attempts.deliver(attempt)) {
-            settleIfIdle();
-            return;
-        }
-        const bool parent = m_currentParent;
-        m_requestId       = 0;
-        if(m_reported) {
-            settleIfIdle();
-            return;
-        }
-        if(std::holds_alternative<ResolutionCancelled>(outcome)) {
-            if(report(ResolutionCancelled{})) {
-                settleIfIdle();
-            }
-            return;
-        }
-        if(const auto* failure = std::get_if<BandcampFetchFailure>(&outcome)) {
-            m_lastHttpStatus = failure->httpStatus;
-            if(m_attempts.canRetry() && isRetriableFetchFailure(*failure)) {
-                scheduleRetry(failure->error, failure->httpStatus);
-                return;
-            }
-            if(parent) {
-                const qint64 trackId = primaryTrackId();
-                if(report(ResolutionFailure{
-                       parentFailure(failure->error, m_currentUrl, trackId, ResolutionStage::Acquire)})) {
-                    settleIfIdle();
-                }
-            }
-            else {
-                if(report(ResolutionFailure{failure->error})) {
-                    settleIfIdle();
-                }
-            }
-            return;
-        }
-
-        BandcampFetchResponse response = std::get<ResolutionSuccess<BandcampFetchResponse>>(std::move(outcome)).value;
-        m_currentUrl                   = response.url;
-        m_context.resourceUrl          = response.url;
-        setPhase(parent ? WorkflowPhase::ParsingParent : WorkflowPhase::ParsingPrimary);
-        parsePage(std::move(response.body), response.url, parent);
-    }
-
-    void parsePage(QByteArray body, QUrl effectiveUrl, bool parent)
-    {
-        m_workerActive = true;
-        const QPointer<BandcampReleaseWorkflow> guard{this};
-        const CorrelationContext context = m_context;
-        const auto stop                  = m_stop;
-        const auto parser                = m_parser;
-        try {
-            QThreadPool::globalInstance()->start(QRunnable::create([guard, body = std::move(body), effectiveUrl, parent,
-                                                                    context, stop, parser]() mutable {
-                ReleaseParseOutcome outcome = ResolutionCancelled{};
-                try {
-                    if(!stop->load(std::memory_order_relaxed)) {
-                        outcome = parser(body, effectiveUrl, context, stop.get());
-                        if(stop->load(std::memory_order_relaxed)) {
-                            outcome = ResolutionCancelled{};
-                        }
-                    }
-                }
-                catch(...) {
-                    outcome = ResolutionFailure{
-                        makeResolutionError(ResolutionErrorCode::MalformedPage, ResolutionStage::Parse, effectiveUrl, 0,
-                                            QStringLiteral("parser"), QStringLiteral("parser dependency failed"))};
-                }
-
-                if(!guard) {
-                    return;
-                }
-                QMetaObject::invokeMethod(
-                    guard,
-                    [guard, parent, effectiveUrl, outcome = std::move(outcome)]() mutable {
-                        if(!guard) {
-                            return;
-                        }
-                        guard->m_workerActive = false;
-                        guard->onParsed(parent, effectiveUrl, std::move(outcome));
-                        if(!guard) {
-                            return;
-                        }
-                        guard->settleIfIdle();
-                    },
-                    Qt::QueuedConnection);
-            }));
-        }
-        catch(...) {
-            m_workerActive = false;
-            const QPointer<BandcampReleaseWorkflow> guard{this};
-            onParsed(parent, effectiveUrl,
-                     ResolutionFailure{makeResolutionError(ResolutionErrorCode::MalformedPage, ResolutionStage::Parse,
-                                                           effectiveUrl, primaryTrackId(), QStringLiteral("parser"),
-                                                           QStringLiteral("parser worker could not be started"))});
-            if(!guard) {
-                return;
-            }
-            guard->settleIfIdle();
-        }
-    }
-
-    void onParsed(bool parent, const QUrl& effectiveUrl, ReleaseParseOutcome outcome)
+    void onPage(bool parent, const QUrl& url, const ReleaseParseOutcome& outcome, const BandcampAttemptPolicy& policy)
     {
         if(m_reported) {
-            return;
-        }
-        if(std::holds_alternative<ResolutionCancelled>(outcome)) {
-            report(ResolutionCancelled{});
             return;
         }
         if(const auto* failure = std::get_if<ResolutionFailure>(&outcome)) {
-            if(parent) {
-                report(ResolutionFailure{
-                    parentFailure(failure->error, effectiveUrl, primaryTrackId(), ResolutionStage::Parse)});
-            }
-            else {
-                report(ResolutionFailure{failure->error});
-            }
+            const QUrl failedUrl = failure->error.resourceUrl.isValid() ? failure->error.resourceUrl : url;
+            report(parent ? BandcampResolutionOutcome{ResolutionFailure{
+                                parentFailure(failure->error, failedUrl, m_context.trackId)}}
+                          : BandcampResolutionOutcome{*failure},
+                   false);
             return;
         }
-
-        ReleaseCandidate candidate = std::get<ResolutionSuccess<ReleaseCandidate>>(std::move(outcome)).value;
+        if(std::holds_alternative<ResolutionCancelled>(outcome)) {
+            report(ResolutionCancelled{}, false);
+            return;
+        }
+        m_timeoutMs                       = policy.attemptTimeoutMs;
+        const ReleaseCandidate& candidate = std::get<ResolutionSuccess<ReleaseCandidate>>(outcome).value;
         if(parent) {
-            if(!std::holds_alternative<AlbumCandidate>(candidate)) {
+            const auto* album = std::get_if<AlbumCandidate>(&candidate);
+            if(!album) {
                 report(ResolutionFailure{makeResolutionError(
-                    ResolutionErrorCode::ParentUnavailable, ResolutionStage::Parse, effectiveUrl, primaryTrackId(),
-                    QStringLiteral("parent.resource"), QStringLiteral("parent response did not identify an album"))});
+                           ResolutionErrorCode::ParentUnavailable, ResolutionStage::Parse, url, m_context.trackId,
+                           QStringLiteral("parent.resource"),
+                           QStringLiteral("parent response did not identify an album"))},
+                       true);
                 return;
             }
-            adoptAlbumId(candidate);
-            m_parentCandidate = std::move(candidate);
-            resolve();
+            if(album->id.isUsable()) {
+                m_context = m_context.withAlbum(album->id.value);
+            }
+            m_parent = candidate;
+            requestResolve();
             return;
         }
-
         if(m_request.page.kind == BandcampPageKind::Album) {
-            adoptAlbumId(candidate);
-            m_primaryCandidate = std::move(candidate);
-            resolve();
+            if(const auto* album = std::get_if<AlbumCandidate>(&candidate); album && album->id.isUsable()) {
+                m_context = m_context.withAlbum(album->id.value);
+            }
+            m_primary = candidate;
+            requestResolve();
             return;
         }
         const auto* track = std::get_if<TrackPageCandidate>(&candidate);
         if(!track) {
             report(ResolutionFailure{makeResolutionError(ResolutionErrorCode::MalformedPage, ResolutionStage::Parse,
-                                                         effectiveUrl, 0, QStringLiteral("identity"),
-                                                         QStringLiteral("parsed resource is not a track"))});
+                                                         url, 0, QStringLiteral("identity"),
+                                                         QStringLiteral("parsed resource is not a track"))},
+                   true);
             return;
         }
         if(track->track.id.isUsable()) {
@@ -438,239 +265,149 @@ private:
         }
         const ParentRequirement requirement = classifyParentEvidence(*track, m_context);
         if(const auto* failure = std::get_if<ResolutionFailure>(&requirement)) {
-            report(*failure);
+            report(*failure, true);
             return;
         }
-        m_primaryCandidate = std::move(candidate);
+        m_primary = candidate;
         if(std::holds_alternative<StandaloneParentEvidence>(requirement)) {
-            resolve();
+            requestResolve();
             return;
         }
-
         const auto& required = std::get<RequiredAlbumParent>(requirement);
         if(required.albumId) {
             m_context = m_context.withAlbum(*required.albumId);
         }
-        fetchPage(BandcampPageUrl{BandcampPageKind::Album, required.url.toString(QUrl::FullyEncoded), {}}, true);
+        load(required.url, true);
     }
 
-    void resolve()
+    void requestResolve()
     {
-        if(m_reported || !m_primaryCandidate) {
+        m_waiting = true;
+        tryResolve();
+    }
+
+    void tryResolve()
+    {
+        if(m_reported || !m_waiting || !m_slots->tryAcquire()) {
             return;
         }
-        setPhase(WorkflowPhase::Resolving);
-        ReleaseCandidate primary = std::move(*m_primaryCandidate);
-        m_primaryCandidate.reset();
-        std::optional<ReleaseCandidate> parent = std::move(m_parentCandidate);
-        m_parentCandidate.reset();
-        CorrelationContext context = m_context;
-        if(m_request.page.kind == BandcampPageKind::Album) {
-            context.resourceUrl = QUrl(m_request.page.url);
+        m_waiting      = false;
+        m_workerActive = true;
+        m_deadline.start(m_timeoutMs);
+        auto primary = std::move(*m_primary);
+        m_primary.reset();
+        auto parent     = std::move(m_parent);
+        const auto page = m_request.page;
+        auto context    = m_context;
+        if(page.kind == BandcampPageKind::Album) {
+            context.resourceUrl = QUrl(page.url);
             context.trackId     = 0;
         }
-        else if(primaryTrackId() > 0) {
-            context.trackId = primaryTrackId();
-        }
-        m_currentUrl = context.resourceUrl;
-
-        m_workerActive = true;
+        const auto stop     = m_stop;
+        const auto delivery = m_delivery;
         const QPointer<BandcampReleaseWorkflow> guard{this};
-        const BandcampPageUrl page = m_request.page;
-        const auto stop            = m_stop;
-        const bool needsParent     = parent.has_value();
-        const QUrl resolutionUrl   = context.resourceUrl;
-        const qint64 trackId       = context.trackId;
-        try {
-            QThreadPool::globalInstance()->start(QRunnable::create([guard, page, primary = std::move(primary),
-                                                                    parent = std::move(parent), context, stop,
-                                                                    needsParent, resolutionUrl, trackId]() mutable {
-                BandcampResolutionOutcome outcome = ResolutionCancelled{};
-                try {
-                    if(!stop->load(std::memory_order_relaxed)) {
-                        outcome = resolveScope(page, primary, needsParent ? &*parent : nullptr, context, stop.get());
-                        if(stop->load(std::memory_order_relaxed)) {
-                            outcome = ResolutionCancelled{};
-                        }
+        QThreadPool::globalInstance()->start(QRunnable::create(
+            [guard, page, primary = std::move(primary), parent = std::move(parent), context, stop, delivery]() mutable {
+                BandcampResolutionOutcome outcome
+                    = resolveScope(page, primary, parent ? &*parent : nullptr, context, stop.get());
+                delivery->post([guard, outcome = std::move(outcome)]() mutable {
+                    if(!guard) {
+                        return;
                     }
-                }
-                catch(...) {
-                    outcome = BandcampResolutionOutcome{ResolutionFailure{makeResolutionError(
-                        ResolutionErrorCode::InvalidField, ResolutionStage::Refine, resolutionUrl, trackId,
-                        QStringLiteral("processor"), QStringLiteral("resolution dependency failed"))}};
-                }
-
-                if(!guard) {
-                    return;
-                }
-                QMetaObject::invokeMethod(
-                    guard,
-                    [guard, outcome = std::move(outcome)]() mutable {
-                        if(!guard) {
-                            return;
-                        }
-                        guard->m_workerActive = false;
-                        if(!guard->report(std::move(outcome)) || !guard) {
-                            return;
-                        }
-                        guard->settleIfIdle();
-                    },
-                    Qt::QueuedConnection);
+                    guard->m_workerActive = false;
+                    guard->m_slots->release();
+                    if(!guard) {
+                        return;
+                    }
+                    if(!guard->m_reported) {
+                        guard->report(std::move(outcome), true);
+                    }
+                    else {
+                        guard->settle();
+                    }
+                });
             }));
-        }
-        catch(...) {
-            m_workerActive = false;
-            if(report(ResolutionFailure{makeResolutionError(
-                   ResolutionErrorCode::InvalidField, ResolutionStage::Refine, context.resourceUrl, context.trackId,
-                   QStringLiteral("processor"), QStringLiteral("resolution worker could not be started"))})) {
-                settleIfIdle();
-            }
-        }
     }
 
-    void adoptAlbumId(const ReleaseCandidate& candidate)
-    {
-        if(const auto* album = std::get_if<AlbumCandidate>(&candidate); album && album->id.isUsable()) {
-            m_context = m_context.withAlbum(album->id.value);
-        }
-    }
-
-    qint64 primaryTrackId() const
-    {
-        if(m_primaryCandidate) {
-            if(const auto* track = std::get_if<TrackPageCandidate>(&*m_primaryCandidate);
-               track && track->track.id.isUsable()) {
-                return track->track.id.value;
-            }
-        }
-        return m_context.trackId;
-    }
-
-    void onAttemptTimedOut()
+    void report(BandcampResolutionOutcome outcome, bool logFailure)
     {
         if(m_reported) {
             return;
-        }
-        ResolutionStage stage = ResolutionStage::Fetch;
-        switch(m_phase) {
-            case WorkflowPhase::FetchingPrimary:
-            case WorkflowPhase::Created:
-                stage = ResolutionStage::Fetch;
-                break;
-            case WorkflowPhase::ParsingPrimary:
-            case WorkflowPhase::ParsingParent:
-                stage = ResolutionStage::Parse;
-                break;
-            case WorkflowPhase::FetchingParent:
-                stage = ResolutionStage::Acquire;
-                break;
-            case WorkflowPhase::Resolving:
-                stage = ResolutionStage::Refine;
-                break;
-        }
-        const ResolutionError error
-            = makeResolutionError(ResolutionErrorCode::Timeout, stage, m_currentUrl, primaryTrackId(),
-                                  QStringLiteral("resource"), QStringLiteral("page attempt timed out"));
-        if(m_attempts.attemptActive() && m_attempts.canRetry()) {
-            abandonFetch();
-            scheduleRetry(error, 0);
-            return;
-        }
-        m_stop->store(true, std::memory_order_relaxed);
-        const QPointer<BandcampReleaseWorkflow> guard{this};
-        abandonFetch();
-        if(!guard) {
-            return;
-        }
-        if(report(ResolutionFailure{error})) {
-            settleIfIdle();
-        }
-    }
-
-    bool report(BandcampResolutionOutcome outcome)
-    {
-        if(m_reported) {
-            return true;
         }
         m_reported = true;
-        m_attempts.stop();
-        if(m_started) {
-            if(const auto* success = std::get_if<ResolutionSuccess<BandcampResolvedData>>(&outcome)) {
-                const qint64 elapsedMs = m_elapsed.elapsed();
-                std::visit(
-                    [this, elapsedMs](const auto& data) {
-                        using Data = std::decay_t<decltype(data)>;
-                        if constexpr(std::is_same_v<Data, BandcampAlbum>) {
-                            logResolvedAlbum(data.metadata, data.tracks.size(), elapsedMs,
-                                             m_context.withAlbum(data.metadata.id));
-                        }
-                        else {
-                            CorrelationContext context = m_context.withTrack(data.track.id);
-                            if(data.album) {
-                                context = context.withAlbum(data.album->id);
-                            }
-                            logResolvedTrack(data.track, elapsedMs, context);
-                        }
-                    },
-                    success->value);
-            }
+        m_deadline.stop();
+        if(const auto* failure = std::get_if<ResolutionFailure>(&outcome); failure && logFailure) {
+            logResolutionFailure(m_context, failure->error, 0);
         }
-        if(const auto* failure = std::get_if<ResolutionFailure>(&outcome)) {
-            if(m_started) {
-                logResolutionFailure(m_context, failure->error, m_lastHttpStatus, m_attempts, m_elapsed.elapsed());
-            }
-            else {
-                logResolutionFailure(m_context, failure->error, m_lastHttpStatus);
-            }
+        if(const auto* success = std::get_if<ResolutionSuccess<BandcampResolvedData>>(&outcome)) {
+            const qint64 elapsed = m_elapsed.elapsed();
+            std::visit(
+                [this, elapsed](const auto& data) {
+                    using Data = std::decay_t<decltype(data)>;
+                    if constexpr(std::is_same_v<Data, BandcampAlbum>) {
+                        const auto& album = data.metadata;
+                        qCInfo(BANDCAMP_RESOLVE).noquote() << formatTraceEvent(
+                            m_context.withAlbum(album.id), QStringLiteral("release_resolve_completed"),
+                            {DiagnosticField::text(QStringLiteral("title"), album.title),
+                             DiagnosticField::text(QStringLiteral("artist"), album.artist),
+                             DiagnosticField::number(QStringLiteral("tracks"), data.tracks.size()),
+                             DiagnosticField::text(QStringLiteral("releaseDate"),
+                                                   album.releaseDate.toString(Qt::ISODate)),
+                             DiagnosticField::url(QStringLiteral("url"), QUrl(album.sourceUrl)),
+                             DiagnosticField::number(QStringLiteral("elapsedMs"), elapsed)});
+                    }
+                    else {
+                        auto context = m_context.withTrack(data.track.id);
+                        if(data.album) {
+                            context = context.withAlbum(data.album->id);
+                        }
+                        qCInfo(BANDCAMP_RESOLVE).noquote() << formatTraceEvent(
+                            context, QStringLiteral("release_resolve_completed"),
+                            {DiagnosticField::text(QStringLiteral("title"), data.track.title),
+                             DiagnosticField::text(QStringLiteral("artist"), data.track.artist),
+                             DiagnosticField::text(QStringLiteral("releaseDate"),
+                                                   data.track.releaseDate.toString(Qt::ISODate)),
+                             DiagnosticField::url(QStringLiteral("url"), QUrl(data.track.sourceUrl)),
+                             DiagnosticField::number(QStringLiteral("elapsedMs"), elapsed)});
+                    }
+                },
+                success->value);
         }
         const QPointer<BandcampReleaseWorkflow> guard{this};
-        m_outcomeCallback(m_request.key, std::move(outcome));
-        return guard;
+        const auto callback = m_outcomeCallback;
+        const QString key   = m_request.key;
+        callback(key, std::move(outcome));
+        if(guard) {
+            settle();
+        }
     }
 
-    void settleIfIdle()
+    void settle()
     {
-        if(m_settled || !m_attempts.idle() || m_workerActive) {
+        if(!m_reported || m_workerActive || m_settled) {
             return;
         }
-        if(!m_reported) {
-            if(!report(ResolutionFailure{makeResolutionError(
-                   ResolutionErrorCode::FetchFailed, ResolutionStage::Fetch, m_currentUrl, primaryTrackId(),
-                   QStringLiteral("workflow"), QStringLiteral("release workflow ended without an outcome"))})) {
-                return;
-            }
-        }
-        m_settled = true;
-        const QPointer<BandcampReleaseWorkflow> guard{this};
-        m_settledCallback(m_request.key);
-        if(!guard) {
-            return;
-        }
+        m_settled           = true;
+        const auto callback = m_settledCallback;
+        const QString key   = m_request.key;
+        callback(key);
     }
 
-    void setPhase(WorkflowPhase phase)
-    {
-        m_phase = phase;
-    }
-
-    QPointer<BandcampClient> m_client;
-    BandcampOperationId m_operationId{0};
+    QPointer<BandcampPageLoads> m_loads;
     BandcampReleaseRequest m_request;
-    BandcampAttemptSupervisor m_attempts;
-    BandcampPageParser m_parser;
+    std::shared_ptr<BandcampWorkflowSlots> m_slots;
     OutcomeCallback m_outcomeCallback;
     SettledCallback m_settledCallback;
-    std::shared_ptr<std::atomic_bool> m_stop{std::make_shared<std::atomic_bool>(false)};
+    int m_timeoutMs{DefaultAttemptTimeoutMs};
     CorrelationContext m_context;
-    std::optional<ReleaseCandidate> m_primaryCandidate;
-    std::optional<ReleaseCandidate> m_parentCandidate;
-    QUrl m_currentUrl;
-    bool m_currentParent{false};
-    BandcampClient::RequestId m_requestId{0};
-    WorkflowPhase m_phase{WorkflowPhase::Created};
-    int m_lastHttpStatus{0};
+    std::shared_ptr<std::atomic_bool> m_stop{std::make_shared<std::atomic_bool>(false)};
+    std::shared_ptr<BandcampWorkerDelivery> m_delivery{std::make_shared<BandcampWorkerDelivery>(this)};
+    std::optional<ReleaseCandidate> m_primary;
+    std::optional<ReleaseCandidate> m_parent;
+    BandcampPageLoads::Subscription m_subscription{0};
+    QTimer m_deadline;
     QElapsedTimer m_elapsed;
-    bool m_started{false};
+    bool m_waiting{false};
     bool m_workerActive{false};
     bool m_reported{false};
     bool m_settled{false};
@@ -679,38 +416,29 @@ private:
 
 struct BandcampReleaseResolver::Impl
 {
-    BandcampReleaseResolver* owner{nullptr};
-    BandcampClient* client{nullptr};
-    BandcampOperationId operationId{0};
+    BandcampReleaseResolver* owner;
+    BandcampPageLoads* loads;
     QVector<BandcampReleaseRequest> pending;
-    qsizetype nextRequest{0};
     OperationOptions options;
-    BandcampPageParser parser;
-    std::shared_ptr<BandcampWorkflowSlots> workflowSlots;
+    std::shared_ptr<BandcampWorkflowSlots> capacity;
     QHash<QString, BandcampReleaseWorkflow*> active;
-    QHash<QString, BandcampResolvedData> cache;
     QHash<QString, BandcampResolutionOutcome> outcomes;
-    qsizetype outcomeDeliveryDepth{0};
+    qsizetype nextRequest{0};
+    qsizetype deliveryDepth{0};
     bool started{false};
     bool cancelled{false};
     bool completionSent{false};
     bool quietSent{false};
     bool pumpQueued{false};
 
-    Impl(BandcampReleaseResolver* resolver, QNetworkAccessManager* network, BandcampOperationId id,
-         QVector<BandcampReleaseRequest> requests, OperationOptions operationOptions, BandcampPageParser pageParser,
-         std::shared_ptr<BandcampWorkflowSlots> capacity)
+    Impl(BandcampReleaseResolver* resolver, BandcampPageLoads* pageLoads, QVector<BandcampReleaseRequest> requests,
+         OperationOptions operationOptions, std::shared_ptr<BandcampWorkflowSlots> pool)
         : owner{resolver}
-        , client{new BandcampClient(network, resolver)}
-        , operationId{id}
+        , loads{pageLoads}
         , pending{std::move(requests)}
         , options{operationOptions}
-        , parser{std::move(pageParser)}
-        , workflowSlots{std::move(capacity)}
-    {
-        QObject::connect(workflowSlots.get(), &BandcampWorkflowSlots::capacityAvailable, owner,
-                         [this]() { schedulePump(); });
-    }
+        , capacity{std::move(pool)}
+    { }
 
     void start()
     {
@@ -718,12 +446,7 @@ struct BandcampReleaseResolver::Impl
             return;
         }
         started = true;
-        const QPointer<BandcampReleaseResolver> guard{owner};
         pump();
-        if(!guard) {
-            return;
-        }
-        maybeComplete();
     }
 
     void cancel()
@@ -734,19 +457,16 @@ struct BandcampReleaseResolver::Impl
         cancelled = true;
         const QPointer<BandcampReleaseResolver> guard{owner};
         while(nextRequest < pending.size()) {
-            const BandcampReleaseRequest request = pending.at(nextRequest++);
-            publish(request.key, ResolutionCancelled{});
+            publish(pending.at(nextRequest++).key, ResolutionCancelled{});
             if(!guard) {
                 return;
             }
         }
         const auto running = active.values();
         for(BandcampReleaseWorkflow* workflow : running) {
-            if(workflow) {
-                workflow->cancel();
-                if(!guard) {
-                    return;
-                }
+            workflow->cancel();
+            if(!guard) {
+                return;
             }
         }
         maybeComplete();
@@ -759,72 +479,45 @@ struct BandcampReleaseResolver::Impl
             return;
         }
         while(nextRequest < pending.size() && active.size() < options.parallelism) {
-            const BandcampReleaseRequest request = pending.at(nextRequest);
-            const QString identity               = bandcampPageKey(request.page);
-            if(cache.contains(identity)) {
-                qCDebug(BANDCAMP_TRACE_RESOLVE).noquote() << formatTraceEvent(
-                    releaseRequestContext(request), QStringLiteral("domain_cache_hit"),
-                    {DiagnosticField::text(QStringLiteral("scope"), pageKindName(request.page.kind))});
-                ++nextRequest;
-                const QPointer<BandcampReleaseResolver> guard{owner};
-                publish(request.key, ResolutionSuccess<BandcampResolvedData>{cache.value(identity)}, identity);
-                if(!guard) {
-                    return;
-                }
-                if(cancelled || completionSent) {
-                    return;
-                }
-                continue;
-            }
-            if(!workflowSlots->tryAcquire()) {
-                break;
-            }
-            ++nextRequest;
-            auto* workflow = new BandcampReleaseWorkflow(
-                client, operationId, request,
-                BandcampAttemptPolicy{options.attemptTimeoutMs, options.maxAttempts, options.attemptCooldownMs}, parser,
-                [this, identity](const QString& key, BandcampResolutionOutcome outcome) {
-                    publish(key, std::move(outcome), identity);
-                },
-                [this](const QString& key) { workflowSettled(key); }, owner);
+            const auto request = pending.at(nextRequest++);
+            auto* workflow     = new BandcampReleaseWorkflow{
+                loads,
+                request,
+                capacity,
+                [this](const QString& key, BandcampResolutionOutcome outcome) { publish(key, std::move(outcome)); },
+                [this](const QString& key) { workflowSettled(key); },
+                owner};
             active.insert(request.key, workflow);
             const QPointer<BandcampReleaseResolver> guard{owner};
             emit owner->activeCountChanged(active.size());
             if(!guard) {
                 return;
             }
-            workflow->start();
-            if(!guard) {
+            if(cancelled || completionSent) {
                 return;
             }
-            if(cancelled || completionSent) {
+            workflow->start();
+            if(!guard || cancelled || completionSent) {
                 return;
             }
         }
         maybeComplete();
     }
 
-    void publish(const QString& key, BandcampResolutionOutcome outcome, const QString& identity = {})
+    void publish(const QString& key, BandcampResolutionOutcome outcome)
     {
         if(outcomes.contains(key)) {
             return;
         }
-        if(!identity.isEmpty()) {
-            if(const auto* success = std::get_if<ResolutionSuccess<BandcampResolvedData>>(&outcome)) {
-                cache.insert(identity, success->value);
-            }
-        }
         outcomes.insert(key, std::move(outcome));
-        const auto it = outcomes.constFind(key);
-        if(it != outcomes.cend()) {
-            const QPointer<BandcampReleaseResolver> guard{owner};
-            ++outcomeDeliveryDepth;
-            emit owner->keyedOutcomeReady(key, it.value());
-            if(!guard) {
-                return;
-            }
-            --outcomeDeliveryDepth;
+        const BandcampResolutionOutcome result = outcomes.constFind(key).value();
+        const QPointer<BandcampReleaseResolver> guard{owner};
+        ++deliveryDepth;
+        emit owner->keyedOutcomeReady(key, result);
+        if(!guard) {
+            return;
         }
+        --deliveryDepth;
         maybeComplete();
     }
 
@@ -834,25 +527,18 @@ struct BandcampReleaseResolver::Impl
         if(it == active.end()) {
             return;
         }
-        BandcampReleaseWorkflow* workflow = it.value();
+        auto* workflow = it.value();
         active.erase(it);
-        if(workflow) {
-            workflow->deleteLater();
-        }
+        workflow->deleteLater();
         const QPointer<BandcampReleaseResolver> guard{owner};
-        workflowSlots->release();
-        if(!guard) {
-            return;
-        }
         emit owner->activeCountChanged(active.size());
         if(!guard) {
             return;
         }
         maybeComplete();
-        if(!guard) {
-            return;
+        if(guard) {
+            schedulePump();
         }
-        schedulePump();
     }
 
     void schedulePump()
@@ -869,7 +555,7 @@ struct BandcampReleaseResolver::Impl
 
     void maybeComplete()
     {
-        if(outcomeDeliveryDepth != 0) {
+        if(deliveryDepth) {
             return;
         }
         if(started && !completionSent && outcomes.size() == pending.size()) {
@@ -882,40 +568,33 @@ struct BandcampReleaseResolver::Impl
         }
         if(completionSent && active.isEmpty() && !quietSent) {
             quietSent = true;
-            const QPointer<BandcampReleaseResolver> guard{owner};
             emit owner->physicallyQuiescent();
         }
     }
 };
 
-BandcampReleaseResolver::BandcampReleaseResolver(QNetworkAccessManager* network, BandcampOperationId operationId,
-                                                 QVector<BandcampReleaseRequest> requests, OperationOptions options,
-                                                 BandcampPageParser parser,
+BandcampReleaseResolver::BandcampReleaseResolver(BandcampPageLoads* pageLoads, QVector<BandcampReleaseRequest> requests,
+                                                 OperationOptions options,
                                                  std::shared_ptr<BandcampWorkflowSlots> workflowSlots, QObject* parent)
     : QObject{parent}
-    , m_impl{std::make_unique<Impl>(this, network, operationId, std::move(requests), options, std::move(parser),
-                                    std::move(workflowSlots))}
+    , m_impl{std::make_unique<Impl>(this, pageLoads, std::move(requests), options, std::move(workflowSlots))}
 { }
 
 BandcampReleaseResolver::~BandcampReleaseResolver() = default;
-
 void BandcampReleaseResolver::start()
 {
     m_impl->start();
 }
-
 void BandcampReleaseResolver::cancel()
 {
     m_impl->cancel();
 }
-
 bool BandcampReleaseResolver::isComplete() const
 {
     return m_impl->completionSent;
 }
-
 qsizetype BandcampReleaseResolver::completedOutcomeCount() const
 {
-    return static_cast<qsizetype>(m_impl->outcomes.size());
+    return m_impl->outcomes.size();
 }
 } // namespace Fooyin::Bandcamp

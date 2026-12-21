@@ -9,14 +9,14 @@
 
 namespace Fooyin::Bandcamp {
 namespace {
-int readClamped(const QSettings& settings, const char* key, int fallback, int min, int max)
+int readClamped(bool present, const QVariant& raw, const char* key, int fallback, int min, int max)
 {
-    if(!settings.contains(key)) {
+    if(!present) {
         return fallback;
     }
 
     bool ok{false};
-    const qlonglong value = settings.value(key).toLongLong(&ok);
+    const qlonglong value = raw.toLongLong(&ok);
     if(!ok) {
         qCWarning(BANDCAMP_SETTINGS) << "value" << key << "is not a number, using" << fallback;
         return fallback;
@@ -27,6 +27,11 @@ int readClamped(const QSettings& settings, const char* key, int fallback, int mi
         qCWarning(BANDCAMP_SETTINGS) << "value" << key << "out of range, clamped to" << clamped;
     }
     return static_cast<int>(clamped);
+}
+
+int readClamped(const QSettings& settings, const char* key, int fallback, int min, int max)
+{
+    return readClamped(settings.contains(key), settings.value(key), key, fallback, min, max);
 }
 
 bool readBool(const QSettings& settings, const char* key, bool fallback)
@@ -47,6 +52,30 @@ bool readBool(const QSettings& settings, const char* key, bool fallback)
     return fallback;
 }
 } // namespace
+
+int BandcampAttemptPolicyReader::readValue(const QSettings& settings, const char* key, int fallback, int min, int max,
+                                           CachedValue& cached)
+{
+    const bool present = settings.contains(key);
+    const QVariant raw = settings.value(key);
+    if(!cached.initialized || cached.present != present || cached.raw != raw) {
+        cached.value       = readClamped(present, raw, key, fallback, min, max);
+        cached.raw         = raw;
+        cached.present     = present;
+        cached.initialized = true;
+    }
+    return cached.value;
+}
+
+BandcampAttemptPolicy BandcampAttemptPolicyReader::read(const QSettings& settings)
+{
+    return {
+        readValue(settings, AttemptTimeoutKey, DefaultAttemptTimeoutMs, MinAttemptTimeoutMs, MaxAttemptTimeoutMs,
+                  m_timeout),
+        readValue(settings, MaxAttemptsKey, DefaultAttemptsPerPage, MinAttemptsPerPage, MaxAttemptsPerPage, m_attempts),
+        readValue(settings, AttemptCooldownKey, DefaultAttemptCooldownMs, MinAttemptCooldownMs, MaxAttemptCooldownMs,
+                  m_cooldown)};
+}
 
 BandcampSettings loadBandcampSettings(const QSettings& settings)
 {
@@ -100,21 +129,15 @@ OperationOptions makeOperationOptions(const BandcampSettings& settings)
 {
     OperationOptions options;
     options.parallelism                = settings.parallelism;
-    options.attemptTimeoutMs           = settings.attemptTimeoutMs;
     options.discographyOrder           = settings.discographyOrder;
     options.prePlaybackRefreshWindowMs = refreshWindowMilliseconds(settings.prePlaybackRefreshWindowMinutes);
-    options.maxAttempts                = settings.maxAttempts;
-    options.attemptCooldownMs          = settings.attemptCooldownMs;
     return options;
 }
 
 OperationOptions clampOperationOptions(OperationOptions options)
 {
-    options.parallelism       = std::clamp(options.parallelism, MinParallelism, MaxParallelism);
-    options.attemptTimeoutMs  = std::clamp(options.attemptTimeoutMs, MinAttemptTimeoutMs, MaxAttemptTimeoutMs);
-    options.maxAttempts       = std::clamp(options.maxAttempts, MinAttemptsPerPage, MaxAttemptsPerPage);
-    options.attemptCooldownMs = std::clamp(options.attemptCooldownMs, MinAttemptCooldownMs, MaxAttemptCooldownMs);
-    const int order           = static_cast<int>(options.discographyOrder);
+    options.parallelism = std::clamp(options.parallelism, MinParallelism, MaxParallelism);
+    const int order     = static_cast<int>(options.discographyOrder);
     if(order < static_cast<int>(BandcampDiscographyOrder::Default)
        || order > static_cast<int>(BandcampDiscographyOrder::Descending)) {
         qCWarning(BANDCAMP_SETTINGS) << "discography order" << order << "is invalid, using Default";

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bandcampattemptsupervisor.h"
 #include "bandcamporchestrator.h"
 #include "bandcampparser.h"
 
@@ -23,7 +24,7 @@ public:
     using OutcomeCallback = std::function<void(BandcampListingParseOutcome)>;
 
     BandcampListingResolver(QNetworkAccessManager* network, BandcampOperationId operationId, QUrl pageUrl,
-                            int attemptTimeoutMs, int maxAttempts, int attemptCooldownMs, BandcampListingParser parser,
+                            BandcampAttemptPolicy policy, BandcampListingParser parser,
                             std::shared_ptr<BandcampWorkflowSlots> workflowSlots, OutcomeCallback callback,
                             QObject* parent = nullptr);
     ~BandcampListingResolver() override;

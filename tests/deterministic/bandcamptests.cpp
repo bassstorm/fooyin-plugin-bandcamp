@@ -1,3 +1,4 @@
+#include "bandcamplogcapture.h"
 #include "bandcampparser.h"
 #include "bandcampsettings.h"
 #include "bandcamptestpages.h"
@@ -299,6 +300,34 @@ private slots:
         QCOMPARE(values.prePlaybackRefreshWindowMinutes, DefaultRefreshWindowMinutes);
     }
 
+    void attemptPolicyReaderTracksChangesWithoutRepeatingWarnings()
+    {
+        LogCapture logs{u"fy.bandcamp.settings.warning=true"_s};
+        const QString path = m_dir.filePath(u"policy.ini"_s);
+        QSettings settings(path, QSettings::IniFormat);
+        settings.setValue(DiscographyOrderKey, u"invalid"_s);
+        settings.setValue(MaxAttemptsKey, 0);
+        BandcampAttemptPolicyReader reader;
+
+        QCOMPARE(reader.read(settings).maxAttempts, MinAttemptsPerPage);
+        QCOMPARE(reader.read(settings).maxAttempts, MinAttemptsPerPage);
+        QSettings changed(path, QSettings::IniFormat);
+        changed.setValue(AttemptTimeoutKey, 5000);
+        QCOMPARE(reader.read(settings).attemptTimeoutMs, 5000);
+        auto warnings = capturedLogsSnapshot();
+        QCOMPARE(warnings.size(), 1);
+        QVERIFY(warnings.first().message.contains(QString::fromLatin1(MaxAttemptsKey)));
+
+        changed.setValue(MaxAttemptsKey, 3);
+        changed.setValue(AttemptCooldownKey, 250);
+        const auto updated = reader.read(settings);
+        QCOMPARE(updated.maxAttempts, 3);
+        QCOMPARE(updated.cooldownMs, 250);
+        changed.remove(MaxAttemptsKey);
+        QCOMPARE(reader.read(settings).maxAttempts, DefaultAttemptsPerPage);
+        QCOMPARE(capturedLogsSnapshot().size(), 1);
+    }
+
     void refreshWindowConversionAndOptionSnapshotAreBounded()
     {
         QCOMPARE(refreshWindowMilliseconds(0), 0);
@@ -310,16 +339,10 @@ private slots:
 
         OperationOptions options;
         options.parallelism                = 99;
-        options.attemptTimeoutMs           = 1;
-        options.maxAttempts                = 0;
-        options.attemptCooldownMs          = -5;
         options.discographyOrder           = static_cast<BandcampDiscographyOrder>(99);
         options.prePlaybackRefreshWindowMs = std::numeric_limits<qint64>::max();
         const OperationOptions snapshot    = clampOperationOptions(options);
         QCOMPARE(snapshot.parallelism, MaxParallelism);
-        QCOMPARE(snapshot.attemptTimeoutMs, MinAttemptTimeoutMs);
-        QCOMPARE(snapshot.maxAttempts, MinAttemptsPerPage);
-        QCOMPARE(snapshot.attemptCooldownMs, MinAttemptCooldownMs);
         QCOMPARE(snapshot.discographyOrder, BandcampDiscographyOrder::Default);
         QCOMPARE(snapshot.prePlaybackRefreshWindowMs, MaxRefreshWindowMinutes * RefreshWindowMsPerMinute);
 

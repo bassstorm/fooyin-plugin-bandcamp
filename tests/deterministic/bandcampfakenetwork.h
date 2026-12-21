@@ -26,6 +26,7 @@ struct FakeResponse
     bool finalOnly{false};
     bool holdDelivery{false};
     bool holdAfterAbort{false};
+    QByteArray retryAfter;
 };
 
 class FakeReply final : public QNetworkReply
@@ -46,6 +47,9 @@ public:
         setUrl(request.url());
         setOperation(QNetworkAccessManager::GetOperation);
         setAttribute(QNetworkRequest::HttpStatusCodeAttribute, m_response.status);
+        if(!m_response.retryAfter.isEmpty()) {
+            setRawHeader("Retry-After", m_response.retryAfter);
+        }
         if(m_response.redirectTarget.isValid()) {
             setAttribute(QNetworkRequest::RedirectionTargetAttribute, m_response.redirectTarget);
         }

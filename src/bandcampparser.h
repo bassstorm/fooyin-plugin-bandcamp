@@ -11,6 +11,7 @@
 #include <QUrl>
 
 #include <atomic>
+#include <functional>
 #include <optional>
 #include <utility>
 
@@ -163,6 +164,8 @@ struct TrackPageCandidate
 
 using ReleaseCandidate    = std::variant<AlbumCandidate, TrackPageCandidate>;
 using ReleaseParseOutcome = ResolutionOutcome<ReleaseCandidate>;
+using BandcampPageParser
+    = std::function<ReleaseParseOutcome(const QByteArray&, const QUrl&, CorrelationContext, const std::atomic_bool*)>;
 
 struct BandcampListingReference
 {

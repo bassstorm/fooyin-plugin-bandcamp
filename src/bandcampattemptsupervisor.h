@@ -1,18 +1,12 @@
 #pragma once
 
 #include "bandcampclient.h"
+#include "bandcampsettings.h"
 
 #include <QObject>
 #include <QTimer>
 
 namespace Fooyin::Bandcamp {
-struct BandcampAttemptPolicy
-{
-    int attemptTimeoutMs{0};
-    int maxAttempts{1};
-    int cooldownMs{0};
-};
-
 // Only transient transport and server-side failures are repeated. Deterministic failures such as an oversized page,
 // an unsupported redirect, or any permanent client error (401, 403, 404, 410, ...) would fail the same way again.
 inline bool isRetriableFetchFailure(const BandcampFetchFailure& failure)
@@ -45,7 +39,8 @@ public:
     int attemptsMade() const;
     int maxAttempts() const;
     int cooldownMs() const;
-    void beginRetry();
+    [[nodiscard]] std::optional<int> retryDelay(const BandcampFetchFailure& failure) const;
+    void beginRetry(int delayMs = -1);
     void stop();
     bool idle() const;
 
@@ -62,5 +57,6 @@ private:
     int m_outstanding{0};
     bool m_active{false};
     bool m_retryPending{false};
+    int m_retryDelayMs{0};
 };
 } // namespace Fooyin::Bandcamp

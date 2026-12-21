@@ -4,11 +4,18 @@
 #include "bandcamplogcapture.h"
 #include "bandcamplogging.h"
 #include "bandcampparser.h"
+#include "bandcampsettings.h"
 
+#include <QDateTime>
 #include <QEventLoop>
+#include <QLocale>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QTimeZone>
 #include <QTimer>
 #include <QtTest>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -111,6 +118,130 @@ private slots:
         QVERIFY(failure);
         QCOMPARE(failure->error.code, ResolutionErrorCode::FetchFailed);
         QCOMPARE(failure->error.reason, u"no HTTP response received"_s);
+    }
+
+    void retryAfterIsValidated()
+    {
+        FakeNetworkManager network;
+        QByteArray header = "2";
+        network.setResponder(
+            [&header](const QNetworkRequest&) { return FakeResponse{.status = 429, .retryAfter = header}; });
+        BandcampClient client{&network};
+        auto failure = [&]() {
+            const auto response = fetchAndWait(client, AlbumUrl);
+            return std::get<BandcampFetchFailure>(*response.response);
+        };
+        QCOMPARE(failure().retryAfterMs, std::optional<qint64>{2000});
+        header = "1.5";
+        QVERIFY(!failure().retryAfterMs);
+        header = "-1";
+        QVERIFY(!failure().retryAfterMs);
+        header = "999999999999999999999999999";
+        QVERIFY(failure().retryAfterMs.value() > 30000);
+        header = QLocale::c()
+                     .toString(QDateTime::currentDateTimeUtc().addSecs(5),
+                               QStringLiteral("ddd, dd MMM yyyy HH:mm:ss 'GMT'"))
+                     .toLatin1();
+        const auto dateDelay = failure().retryAfterMs;
+        QVERIFY(dateDelay);
+        QVERIFY(*dateDelay >= 1000 && *dateDelay <= 5000);
+        header = QLocale::c()
+                     .toString(QDateTime::currentDateTimeUtc().addSecs(5),
+                               QStringLiteral("dddd, dd-MMM-yy HH:mm:ss 'GMT'"))
+                     .toLatin1();
+        const auto obsoleteDelay = failure().retryAfterMs;
+        QVERIFY(obsoleteDelay);
+        QVERIFY(*obsoleteDelay >= 1000 && *obsoleteDelay <= 5000);
+        for(const QByteArray& date :
+            {QByteArray{"Sun, 06 Nov 1994 08:49:37 GMT"}, QByteArray{"Sunday, 06-Nov-94 08:49:37 GMT"},
+             QByteArray{"Sun Nov  6 08:49:37 1994"}}) {
+            header = date;
+            QCOMPARE(failure().retryAfterMs, std::optional<qint64>{0});
+        }
+    }
+
+    void retryAfterHttpDatesIgnoreLocalDstGap()
+    {
+        constexpr auto ChildFlag = "BANDCAMP_DST_TEST_CHILD";
+        if(qEnvironmentVariableIsEmpty(ChildFlag)) {
+            QProcess child;
+            auto environment = QProcessEnvironment::systemEnvironment();
+            environment.insert(u"TZ"_s, u"America/New_York"_s);
+            environment.insert(QString::fromLatin1(ChildFlag), u"1"_s);
+            child.setProcessEnvironment(environment);
+            child.start(QCoreApplication::applicationFilePath(),
+                        {u"--client-tests"_s, u"retryAfterHttpDatesIgnoreLocalDstGap"_s});
+            QVERIFY(child.waitForStarted(3000));
+            QTRY_COMPARE_WITH_TIMEOUT(child.state(), QProcess::NotRunning, 10000);
+            const QByteArray output = child.readAllStandardOutput() + child.readAllStandardError();
+            QVERIFY2(child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0, output.constData());
+            return;
+        }
+
+        const QTimeZone zone{"America/New_York"};
+        QVERIFY(zone.isValid());
+        QCOMPARE(QTimeZone::systemTimeZoneId(), zone.id());
+        QDateTime cursor   = QDateTime::currentDateTimeUtc();
+        int previousOffset = zone.offsetFromUtc(cursor);
+        QTimeZone::OffsetData transition;
+        QDateTime target;
+        for(int i = 0; i < 4; ++i) {
+            transition = zone.nextTransition(cursor);
+            QVERIFY(transition.atUtc.isValid());
+            target = QDateTime{transition.atUtc.date(), QTime{2, 30}, Qt::UTC};
+            if(transition.offsetFromUtc > previousOffset && target > QDateTime::currentDateTimeUtc()) {
+                break;
+            }
+            previousOffset = transition.offsetFromUtc;
+            cursor         = transition.atUtc.addSecs(1);
+        }
+        QVERIFY(transition.offsetFromUtc > previousOffset);
+        QVERIFY(target > QDateTime::currentDateTimeUtc());
+        QVERIFY((!QDateTime{target.date(), target.time(), zone}.isValid()));
+
+        QByteArray header;
+        FakeNetworkManager network;
+        network.setResponder(
+            [&header](const QNetworkRequest&) { return FakeResponse{.status = 429, .retryAfter = header}; });
+        BandcampClient client{&network};
+        for(const QString& format :
+            {u"ddd, dd MMM yyyy HH:mm:ss 'GMT'"_s, u"dddd, dd-MMM-yy HH:mm:ss 'GMT'"_s, u"ddd MMM d HH:mm:ss yyyy"_s}) {
+            header              = QLocale::c().toString(target, format).toLatin1();
+            const auto response = fetchAndWait(client, AlbumUrl);
+            QVERIFY(response.response.has_value());
+            const auto& failure = std::get<BandcampFetchFailure>(*response.response);
+            QVERIFY(failure.retryAfterMs.has_value());
+            QVERIFY(*failure.retryAfterMs > MaxAttemptCooldownMs);
+        }
+    }
+
+    void stuckAbortIsEventuallyDestroyed()
+    {
+        LogCapture logs{u"fy.bandcamp.fetch.warning=true"_s};
+        FakeNetworkManager network;
+        network.setResponder(
+            [](const QNetworkRequest&) { return FakeResponse{.holdDelivery = true, .holdAfterAbort = true}; });
+        BandcampClient client{&network};
+        int calls     = 0;
+        const auto id = client.fetch(AlbumUrl, [&calls](BandcampFetchOutcome outcome) {
+            if(std::holds_alternative<ResolutionCancelled>(outcome)) {
+                ++calls;
+            }
+        });
+        QElapsedTimer elapsed;
+        elapsed.start();
+        client.cancel(id);
+        QCOMPARE(network.liveReplyCount(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(calls, 1, ClientAbortSettlementTimeoutMs + 2000);
+        QVERIFY(elapsed.elapsed() >= ClientAbortSettlementTimeoutMs);
+        QTRY_COMPARE(network.liveReplyCount(), 0);
+        const auto records = capturedLogsSnapshot();
+        const auto warning = std::find_if(records.cbegin(), records.cend(), [](const CapturedLog& log) {
+            return log.type == QtWarningMsg && log.message.contains(u"abort_settlement_timeout"_s);
+        });
+        QVERIFY(warning != records.cend());
+        QVERIFY(warning->message.contains(u"https://artist.bandcamp.com/album/record"_s));
+        QVERIFY(!warning->message.contains(u"SECRET"_s));
     }
 
     void oversizedBodyIsRejected()

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QVariant>
 #include <QtGlobal>
 
 class QSettings;
@@ -51,14 +52,40 @@ struct BandcampSettings
     bool prefetchUpcomingReleases{true};
 };
 
+struct BandcampAttemptPolicy
+{
+    int attemptTimeoutMs{DefaultAttemptTimeoutMs};
+    int maxAttempts{DefaultAttemptsPerPage};
+    int cooldownMs{DefaultAttemptCooldownMs};
+};
+
+class BandcampAttemptPolicyReader
+{
+public:
+    BandcampAttemptPolicy read(const QSettings& settings);
+
+private:
+    struct CachedValue
+    {
+        QVariant raw;
+        int value{0};
+        bool present{false};
+        bool initialized{false};
+    };
+
+    static int readValue(const QSettings& settings, const char* key, int fallback, int min, int max,
+                         CachedValue& cached);
+
+    CachedValue m_timeout;
+    CachedValue m_attempts;
+    CachedValue m_cooldown;
+};
+
 struct OperationOptions
 {
     int parallelism{DefaultParallelism};
-    int attemptTimeoutMs{DefaultAttemptTimeoutMs};
     BandcampDiscographyOrder discographyOrder{BandcampDiscographyOrder::Default};
     qint64 prePlaybackRefreshWindowMs{DefaultRefreshWindowMinutes * RefreshWindowMsPerMinute};
-    int maxAttempts{DefaultAttemptsPerPage};
-    int attemptCooldownMs{DefaultAttemptCooldownMs};
 };
 
 // Missing or non-numeric values fall back to defaults. Out-of-range values are clamped. Both are logged.

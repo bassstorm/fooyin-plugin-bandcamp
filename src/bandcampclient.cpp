@@ -2,6 +2,8 @@
 
 #include "bandcamplogging.h"
 
+#include <QDateTime>
+#include <QLocale>
 #include <QMetaObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -9,6 +11,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 namespace Fooyin::Bandcamp {
@@ -34,6 +37,53 @@ bool isSafeRedirect(const QUrl& from, const QUrl& to)
 ResolutionError clientError(ResolutionErrorCode code, const QUrl& url, const QString& field, const QString& reason)
 {
     return {code, ResolutionStage::Fetch, url, 0, field, reason};
+}
+
+std::optional<qint64> retryAfter(const QByteArray& header)
+{
+    const QByteArray value = header.trimmed();
+    if(value.isEmpty()) {
+        return std::nullopt;
+    }
+    if(std::all_of(value.cbegin(), value.cend(), [](char c) { return c >= '0' && c <= '9'; })) {
+        bool ok                  = false;
+        const qulonglong seconds = value.toULongLong(&ok);
+        if(!ok || seconds > static_cast<qulonglong>(std::numeric_limits<qint64>::max() / 1000)) {
+            return std::numeric_limits<qint64>::max();
+        }
+        return static_cast<qint64>(seconds) * 1000;
+    }
+    const QString text = QString::fromLatin1(value).simplified();
+    QDateTime date;
+    if(text.endsWith(QStringLiteral(" GMT"))) {
+        date = QLocale::c().toDateTime(text, QStringLiteral("ddd, dd MMM yyyy HH:mm:ss t"));
+    }
+    if(!date.isValid() && text.endsWith(QStringLiteral(" GMT"))) {
+        const qsizetype comma = text.indexOf(QStringLiteral(", "));
+        QString rest          = text.mid(comma + 2);
+        if(comma > 0 && rest.size() == 22 && rest.at(2) == u'-' && rest.at(6) == u'-' && rest.at(7) >= u'0'
+           && rest.at(7) <= u'9' && rest.at(8) >= u'0' && rest.at(8) <= u'9' && rest.at(9) == u' ') {
+            const QDateTime now = QDateTime::currentDateTimeUtc();
+            int year            = (now.date().year() / 100) * 100 + rest.mid(7, 2).toInt();
+            if(year < now.date().year() - 50) {
+                year += 100;
+            }
+            rest.replace(7, 2, QString::number(year));
+            const QDateTime candidate = QLocale::c().toDateTime(rest, QStringLiteral("dd-MMM-yyyy HH:mm:ss t"));
+            if(candidate.isValid() && candidate > now.addYears(50)) {
+                year -= 100;
+                rest.replace(7, 4, QString::number(year));
+            }
+            date = QLocale::c().toDateTime(text.left(comma + 2) + rest, QStringLiteral("dddd, dd-MMM-yyyy HH:mm:ss t"));
+        }
+    }
+    if(!date.isValid()) {
+        date = QLocale::c().toDateTime(text + QStringLiteral(" GMT"), QStringLiteral("ddd MMM d HH:mm:ss yyyy t"));
+    }
+    if(!date.isValid()) {
+        return std::nullopt;
+    }
+    return std::max<qint64>(0, QDateTime::currentDateTimeUtc().msecsTo(date));
 }
 
 } // namespace
@@ -275,6 +325,7 @@ void BandcampClient::onFinished(RequestId id, quint64 generation)
     }
 
     const QNetworkReply::NetworkError networkError = reply->error();
+    const auto retryAfterMs                        = retryAfter(reply->rawHeader("Retry-After"));
     const QUrl initialUrl                          = it->initialUrl;
     QByteArray body                                = std::move(it->body);
     it->reply                                      = nullptr;
@@ -298,7 +349,7 @@ void BandcampClient::onFinished(RequestId id, quint64 generation)
         settle(id,
                BandcampFetchFailure{clientError(ResolutionErrorCode::FetchFailed, effectiveUrl,
                                                 QStringLiteral("httpStatus"), QStringLiteral("HTTP %1").arg(status)),
-                                    status});
+                                    status, retryAfterMs});
         return;
     }
     if(networkError != QNetworkReply::NoError) {
@@ -383,6 +434,18 @@ void BandcampClient::cancel(RequestId id)
     }
     it->cancelled = true;
     if(it->reply) {
+        const quint64 generation = it->replyGeneration;
+        QTimer::singleShot(ClientAbortSettlementTimeoutMs, Qt::PreciseTimer, this, [this, id, generation]() {
+            const auto pending = m_pending.constFind(id);
+            if(pending == m_pending.cend() || pending->replyGeneration != generation || !pending->reply) {
+                return;
+            }
+            CorrelationContext context = pending->context;
+            context.resourceUrl        = pending->currentUrl;
+            qCWarning(BANDCAMP_FETCH).noquote()
+                << formatTraceEvent(context, QStringLiteral("abort_settlement_timeout"), {});
+            pending->reply->deleteLater();
+        });
         it->reply->abort();
     }
 }

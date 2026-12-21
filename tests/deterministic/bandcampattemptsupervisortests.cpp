@@ -26,6 +26,7 @@ private slots:
     void deadlineEmitsTimedOutOnce();
     void beginRetryStopsDeadlineAndEmitsRetryReadyAfterCooldown();
     void stopCancelsDeadlineAndCooldownWithoutReleasingRequests();
+    void retryDelayHonorsOnlySupportedStatusesAndBounds();
 };
 
 void AttemptSupervisorTests::resetBudgetAllowsMaxAttemptsMinusOneRetries()
@@ -189,6 +190,25 @@ void AttemptSupervisorTests::stopCancelsDeadlineAndCooldownWithoutReleasingReque
     QTest::qWait(60);
     QCOMPARE(retryReady.count(), 0);
     QVERIFY(supervisor.idle());
+}
+
+void AttemptSupervisorTests::retryDelayHonorsOnlySupportedStatusesAndBounds()
+{
+    BandcampAttemptSupervisor supervisor{policy(1000, 2, 20)};
+    QCOMPARE(supervisor.retryDelay(BandcampFetchFailure{{}, 429, 10}), std::optional<int>{20});
+    QCOMPARE(supervisor.retryDelay(BandcampFetchFailure{{}, 429, 50}), std::optional<int>{50});
+    QCOMPARE(supervisor.retryDelay(BandcampFetchFailure{{}, 503, MaxAttemptCooldownMs}),
+             std::optional<int>{MaxAttemptCooldownMs});
+    QVERIFY(!supervisor.retryDelay(BandcampFetchFailure{{}, 503, MaxAttemptCooldownMs + 1}));
+    QCOMPARE(supervisor.retryDelay(BandcampFetchFailure{{}, 502, MaxAttemptCooldownMs + 1}), std::optional<int>{20});
+    QCOMPARE(supervisor.retryDelay(BandcampFetchFailure{{}, 500, std::nullopt}), std::optional<int>{20});
+
+    QSignalSpy ready{&supervisor, &BandcampAttemptSupervisor::retryReady};
+    supervisor.resetBudget();
+    supervisor.beginRetry(50);
+    QCOMPARE(supervisor.cooldownMs(), 50);
+    QTRY_COMPARE(ready.count(), 1);
+    QCOMPARE(supervisor.cooldownMs(), 20);
 }
 } // namespace
 

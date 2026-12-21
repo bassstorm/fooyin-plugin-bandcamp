@@ -4,6 +4,7 @@
 #include "bandcampclient.h"
 #include "bandcampdiagnostics.h"
 #include "bandcamplogging.h"
+#include "bandcampworkerdelivery_p.h"
 
 #include <QElapsedTimer>
 #include <QMetaObject>
@@ -26,6 +27,7 @@ struct BandcampListingResolver::Impl
     OutcomeCallback callback;
     BandcampAttemptSupervisor attempts;
     std::shared_ptr<std::atomic_bool> stop{std::make_shared<std::atomic_bool>(false)};
+    std::shared_ptr<BandcampWorkerDelivery> delivery;
     CorrelationContext context;
     BandcampClient::RequestId requestId{0};
     int lastHttpStatus{0};
@@ -35,6 +37,8 @@ struct BandcampListingResolver::Impl
     bool workerActive{false};
     bool reported{false};
     bool settled{false};
+    bool waiting{false};
+    bool retryReady{true};
 
     Impl(BandcampListingResolver* resolver, QNetworkAccessManager* network, BandcampOperationId id, QUrl url,
          BandcampAttemptPolicy policy, BandcampListingParser pageParser,
@@ -47,13 +51,20 @@ struct BandcampListingResolver::Impl
         , workflowSlots{std::move(capacity)}
         , callback{std::move(outcomeCallback)}
         , attempts{policy}
+        , delivery{std::make_shared<BandcampWorkerDelivery>(resolver)}
     {
         context.resourceUrl = pageUrl;
         QObject::connect(&attempts, &BandcampAttemptSupervisor::attemptTimedOut, owner,
                          [this]() { onAttemptTimedOut(); });
-        QObject::connect(&attempts, &BandcampAttemptSupervisor::retryReady, owner, [this]() { issueFetch(); });
-        QObject::connect(workflowSlots.get(), &BandcampWorkflowSlots::capacityAvailable, owner,
-                         [this]() { tryStart(); });
+        QObject::connect(&attempts, &BandcampAttemptSupervisor::retryReady, owner, [this]() {
+            retryReady = true;
+            tryStart();
+        });
+        QObject::connect(workflowSlots.get(), &BandcampWorkflowSlots::capacityAvailable, owner, [this]() {
+            if(started && !reported && waiting && retryReady && !slotHeld) {
+                QTimer::singleShot(0, owner, [this]() { tryStart(); });
+            }
+        });
     }
 
     void start()
@@ -63,34 +74,47 @@ struct BandcampListingResolver::Impl
         }
         started = true;
         elapsed.start();
+        attempts.resetBudget();
+        waiting = true;
         tryStart();
     }
 
     void tryStart()
     {
-        if(!started || reported || slotHeld) {
+        if(!started || reported || !waiting || !retryReady || slotHeld) {
             return;
         }
         if(!workflowSlots || !workflowSlots->tryAcquire()) {
             return;
         }
         slotHeld = true;
-        attempts.resetBudget();
+        waiting  = false;
         issueFetch();
     }
 
     // Each attempt gets its own deadline, so a hung request is abandoned and retried like any other failure.
     void issueFetch()
     {
+        lastHttpStatus   = 0;
         const quint64 id = attempts.issueAttempt();
         requestId        = client->fetch(
             pageUrl, [this, id](BandcampFetchOutcome outcome) { onFetch(id, std::move(outcome)); }, context);
     }
 
-    void scheduleRetry(const ResolutionError& error, int httpStatus)
+    void scheduleRetry(const ResolutionError& error, int httpStatus, int delay)
     {
-        attempts.beginRetry();
+        waiting    = true;
+        retryReady = false;
+        attempts.beginRetry(delay);
         logResolutionRetry(context, error, httpStatus, attempts);
+    }
+
+    void releaseSlot()
+    {
+        if(slotHeld) {
+            slotHeld = false;
+            workflowSlots->release();
+        }
     }
 
     // Detaches the in-flight attempt: its late callback is stale, and the client cancels the underlying reply.
@@ -130,7 +154,7 @@ struct BandcampListingResolver::Impl
             abandonFetch();
             scheduleRetry(makeResolutionError(ResolutionErrorCode::Timeout, ResolutionStage::Fetch, pageUrl, 0,
                                               QString{}, QStringLiteral("attempt timed out")),
-                          0);
+                          0, attempts.cooldownMs());
             return;
         }
         stop->store(true, std::memory_order_relaxed);
@@ -148,15 +172,21 @@ struct BandcampListingResolver::Impl
     void onFetch(quint64 id, BandcampFetchOutcome outcome)
     {
         if(!attempts.deliver(id)) {
+            releaseSlot();
+            if(!reported) {
+                tryStart();
+            }
             settleIfIdle();
             return;
         }
         requestId = 0;
         if(reported) {
+            releaseSlot();
             settleIfIdle();
             return;
         }
         if(std::holds_alternative<ResolutionCancelled>(outcome)) {
+            releaseSlot();
             const QPointer<BandcampListingResolver> guard{owner};
             report(ResolutionCancelled{});
             if(guard) {
@@ -165,11 +195,14 @@ struct BandcampListingResolver::Impl
             return;
         }
         if(const auto* failure = std::get_if<BandcampFetchFailure>(&outcome)) {
-            lastHttpStatus = failure->httpStatus;
-            if(attempts.canRetry() && isRetriableFetchFailure(*failure)) {
-                scheduleRetry(failure->error, failure->httpStatus);
+            lastHttpStatus   = failure->httpStatus;
+            const auto delay = attempts.retryDelay(*failure);
+            if(attempts.canRetry() && isRetriableFetchFailure(*failure) && delay) {
+                scheduleRetry(failure->error, failure->httpStatus, *delay);
+                releaseSlot();
                 return;
             }
+            releaseSlot();
             const QPointer<BandcampListingResolver> guard{owner};
             report(ResolutionFailure{failure->error});
             if(guard) {
@@ -189,56 +222,35 @@ struct BandcampListingResolver::Impl
         const CorrelationContext parseContext = context;
         const auto stopToken                  = stop;
         const auto pageParser                 = parser;
-        try {
-            QThreadPool::globalInstance()->start(
-                QRunnable::create([guard, body = std::move(body), effectiveUrl = std::move(effectiveUrl), parseContext,
-                                   stopToken, pageParser]() mutable {
-                    BandcampListingParseOutcome outcome = ResolutionCancelled{};
-                    try {
-                        if(!stopToken->load(std::memory_order_relaxed)) {
-                            outcome = pageParser(body, effectiveUrl, parseContext, stopToken.get());
-                            if(stopToken->load(std::memory_order_relaxed)) {
-                                outcome = ResolutionCancelled{};
-                            }
-                        }
+        const auto workerDelivery             = delivery;
+        QThreadPool::globalInstance()->start(
+            QRunnable::create([guard, body = std::move(body), effectiveUrl = std::move(effectiveUrl), parseContext,
+                               stopToken, pageParser, workerDelivery]() mutable {
+                BandcampListingParseOutcome outcome = ResolutionCancelled{};
+                if(!stopToken->load(std::memory_order_relaxed)) {
+                    outcome = pageParser(body, effectiveUrl, parseContext, stopToken.get());
+                    if(stopToken->load(std::memory_order_relaxed)) {
+                        outcome = ResolutionCancelled{};
                     }
-                    catch(...) {
-                        outcome = ResolutionFailure{makeResolutionError(
-                            ResolutionErrorCode::MalformedPage, ResolutionStage::Parse, effectiveUrl, 0,
-                            QStringLiteral("listing"), QStringLiteral("listing parser dependency failed"))};
-                    }
-
+                }
+                workerDelivery->post([guard, outcome = std::move(outcome)]() mutable {
                     if(!guard) {
                         return;
                     }
-                    QMetaObject::invokeMethod(
-                        guard,
-                        [guard, outcome = std::move(outcome)]() mutable {
-                            if(!guard) {
-                                return;
-                            }
-                            guard->m_impl->workerActive = false;
-                            if(!guard->m_impl->reported) {
-                                guard->m_impl->report(std::move(outcome));
-                                if(!guard) {
-                                    return;
-                                }
-                            }
-                            guard->m_impl->settleIfIdle();
-                        },
-                        Qt::QueuedConnection);
-                }));
-        }
-        catch(...) {
-            workerActive = false;
-            const QPointer<BandcampListingResolver> guard{owner};
-            report(ResolutionFailure{makeResolutionError(
-                ResolutionErrorCode::MalformedPage, ResolutionStage::Parse, pageUrl, 0, QStringLiteral("listing"),
-                QStringLiteral("listing parser worker could not be started"))});
-            if(guard) {
-                settleIfIdle();
-            }
-        }
+                    guard->m_impl->workerActive = false;
+                    guard->m_impl->releaseSlot();
+                    if(!guard) {
+                        return;
+                    }
+                    if(!guard->m_impl->reported) {
+                        guard->m_impl->report(std::move(outcome));
+                        if(!guard) {
+                            return;
+                        }
+                    }
+                    guard->m_impl->settleIfIdle();
+                });
+            }));
     }
 
     void report(BandcampListingParseOutcome outcome)
@@ -276,30 +288,27 @@ struct BandcampListingResolver::Impl
         }
         settled = true;
         const QPointer<BandcampListingResolver> guard{owner};
-        if(slotHeld) {
-            slotHeld = false;
-            workflowSlots->release();
-            if(!guard) {
-                return;
-            }
+        releaseSlot();
+        if(!guard) {
+            return;
         }
         emit owner->physicallyQuiescent();
     }
 };
 
 BandcampListingResolver::BandcampListingResolver(QNetworkAccessManager* network, BandcampOperationId operationId,
-                                                 QUrl pageUrl, int attemptTimeoutMs, int maxAttempts,
-                                                 int attemptCooldownMs, BandcampListingParser parser,
+                                                 QUrl pageUrl, BandcampAttemptPolicy policy,
+                                                 BandcampListingParser parser,
                                                  std::shared_ptr<BandcampWorkflowSlots> workflowSlots,
                                                  OutcomeCallback callback, QObject* parent)
     : QObject{parent}
-    , m_impl{std::make_unique<Impl>(this, network, operationId, std::move(pageUrl),
-                                    BandcampAttemptPolicy{attemptTimeoutMs, maxAttempts, attemptCooldownMs},
-                                    std::move(parser), std::move(workflowSlots), std::move(callback))}
+    , m_impl{std::make_unique<Impl>(this, network, operationId, std::move(pageUrl), policy, std::move(parser),
+                                    std::move(workflowSlots), std::move(callback))}
 { }
 
 BandcampListingResolver::~BandcampListingResolver()
 {
+    m_impl->delivery->stop();
     m_impl->stop->store(true, std::memory_order_relaxed);
     m_impl->attempts.stop();
     if(m_impl->attempts.attemptActive() && m_impl->client && m_impl->requestId != 0) {

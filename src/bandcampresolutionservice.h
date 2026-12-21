@@ -7,6 +7,7 @@
 #include <QList>
 #include <QObject>
 
+#include <functional>
 #include <memory>
 #include <variant>
 
@@ -64,6 +65,7 @@ struct BandcampResolutionServiceDependencies
 {
     BandcampPageParser parseReleasePage;
     BandcampListingParser parseDiscographyPage;
+    std::function<BandcampAttemptPolicy()> attemptPolicy;
 };
 
 class BandcampResolutionService : public QObject

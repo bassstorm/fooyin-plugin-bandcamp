@@ -1,23 +1,15 @@
 #pragma once
 
 #include "bandcamporchestrator.h"
-#include "bandcampparser.h"
 
-#include <QByteArray>
 #include <QObject>
-#include <QUrl>
 #include <QVector>
 
-#include <atomic>
-#include <functional>
 #include <memory>
-#include <optional>
-
-class QNetworkAccessManager;
 
 namespace Fooyin::Bandcamp {
-using BandcampPageParser
-    = std::function<ReleaseParseOutcome(const QByteArray&, const QUrl&, CorrelationContext, const std::atomic_bool*)>;
+class BandcampPageLoads;
+class BandcampWorkflowSlots;
 
 class BandcampReleaseResolver : public QObject
 {
@@ -25,9 +17,8 @@ class BandcampReleaseResolver : public QObject
 
 public:
     // The caller supplies album or track requests with non-empty, unique keys.
-    BandcampReleaseResolver(QNetworkAccessManager* network, BandcampOperationId operationId,
-                            QVector<BandcampReleaseRequest> requests, OperationOptions options,
-                            BandcampPageParser parser, std::shared_ptr<BandcampWorkflowSlots> workflowSlots,
+    BandcampReleaseResolver(BandcampPageLoads* pageLoads, QVector<BandcampReleaseRequest> requests,
+                            OperationOptions options, std::shared_ptr<BandcampWorkflowSlots> workflowSlots,
                             QObject* parent = nullptr);
     ~BandcampReleaseResolver() override;
 

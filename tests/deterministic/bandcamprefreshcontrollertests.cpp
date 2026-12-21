@@ -532,7 +532,7 @@ void RefreshTests::withdrawalAndDeletion()
     Capture independentResult{independent};
     operation->start(now);
     independent.start(now);
-    QTRY_COMPARE_WITH_TIMEOUT(network.requested.size(), 2, 1000);
+    QTRY_COMPARE_WITH_TIMEOUT(network.requested.size(), 1, 1000);
     operation->cancel();
     QTRY_COMPARE_WITH_TIMEOUT(result.finishes, 1, 1000);
     QCOMPARE(result.summary.cancelled, 1);

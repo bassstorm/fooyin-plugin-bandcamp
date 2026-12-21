@@ -7,6 +7,7 @@
 #include "bandcamptestpages.h"
 #include "bandcamptrackuri.h"
 
+#include <core/coresettings.h>
 #include <core/engine/audioloader.h>
 #include <core/network/remoteioservice.h>
 #include <core/network/remotestreamdevice.h>
@@ -18,7 +19,9 @@
 #include <QDateTime>
 #include <QFile>
 #include <QMetaObject>
+#include <QProcess>
 #include <QPromise>
+#include <QTemporaryDir>
 #include <QtTest>
 
 #include <algorithm>
@@ -431,16 +434,17 @@ private:
 struct PlaybackFixture
 {
     PlaybackFixture(int remoteOpenSucceedsOn, FooyinLibraryApi libraryApi = {},
-                    BandcampLibraryGateway* persistenceGateway = nullptr, QObject* persistenceContext = nullptr)
+                    BandcampLibraryGateway* persistenceGateway = nullptr, QObject* persistenceContext = nullptr,
+                    BandcampResolutionServiceDependencies dependencies = {})
     {
         settingsPath = QCoreApplication::applicationDirPath()
                      + QStringLiteral("/bandcamp-playback-settings-%1.ini").arg(QCoreApplication::applicationPid());
         QFile::remove(settingsPath);
-        settings                = std::make_unique<Fooyin::SettingsManager>(settingsPath);
-        network                 = std::make_shared<FakeNetworkManager>();
-        service                 = std::make_unique<BandcampResolutionService>(network.get());
-        audioLoader             = std::make_shared<Fooyin::AudioLoader>();
-        remoteState             = std::make_shared<RemoteState>();
+        settings    = std::make_unique<Fooyin::SettingsManager>(settingsPath);
+        network     = std::make_shared<FakeNetworkManager>();
+        service     = std::make_unique<BandcampResolutionService>(network.get(), nullptr, std::move(dependencies));
+        audioLoader = std::make_shared<Fooyin::AudioLoader>();
+        remoteState = std::make_shared<RemoteState>();
         remoteState->succeedsOn = remoteOpenSucceedsOn;
         remoteIo                = std::make_unique<FixtureRemoteIo>(network, settings.get(), remoteState);
         bridge
@@ -513,7 +517,8 @@ private slots:
     void shutdownAbortsInnerInitialization();
     void preparationRejectsMainThreadCall();
     void delegateExceptionLatchesPlaybackFailure();
-    void playbackMakesSingleAttemptPerPage();
+    void playbackUsesServiceAttemptPolicy();
+    void playbackDeadlineWithdrawsFromSharedRetry();
 };
 
 void PlaybackTests::streamProbeExtractsDecodedProperties_data()
@@ -1684,17 +1689,89 @@ void PlaybackTests::serviceTeardownFailsPendingPreparation()
     QTRY_COMPARE_WITH_TIMEOUT(fixture.network->liveReplyCount(), qsizetype{0}, 2000);
 }
 
-void PlaybackTests::playbackMakesSingleAttemptPerPage()
+void PlaybackTests::playbackUsesServiceAttemptPolicy()
 {
     PlaybackFixture fixture{1};
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    fixture.network->setResponder([](const QNetworkRequest&) { return FakeResponse{.status = 503}; });
+    int calls        = 0;
+    fixture.network->setResponder([&](const QNetworkRequest&) {
+        if(++calls == 1) {
+            return FakeResponse{.status = 503};
+        }
+        return FakeResponse{
+            .body = albumPage(R"({"type":"album","id":40,"title":"Parent"})", {playbackEntry(456, now + 7'200'000)})};
+    });
     const Fooyin::Track track = playbackTrack(now - 60'000);
     auto bridge               = fixture.bridge;
     auto work = std::async(std::launch::async, [bridge, track]() { return bridge->prepare(track, {}); });
     QTRY_VERIFY_WITH_TIMEOUT(work.wait_for(std::chrono::milliseconds{0}) == std::future_status::ready, 5000);
+    const auto result = work.get();
+    QVERIFY(std::holds_alternative<BandcampPlaybackBridge::PreparedTransport>(result));
+    QCOMPARE(std::get<BandcampPlaybackBridge::PreparedTransport>(result).streamUrl, playbackStream(now + 7'200'000));
+    QCOMPARE(fixture.network->requested.size(), 2);
+}
+
+void PlaybackTests::playbackDeadlineWithdrawsFromSharedRetry()
+{
+    constexpr auto ChildFlag = "BANDCAMP_DEADLINE_TEST_CHILD";
+    if(qEnvironmentVariableIsEmpty(ChildFlag)) {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        QProcess child;
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert(u"XDG_CONFIG_HOME"_s, directory.path());
+        environment.insert(QString::fromLatin1(ChildFlag), u"1"_s);
+        child.setProcessEnvironment(environment);
+        child.start(QCoreApplication::applicationFilePath(),
+                    {u"--playback-tests"_s, u"playbackDeadlineWithdrawsFromSharedRetry"_s});
+        QVERIFY(child.waitForStarted(3000));
+        QTRY_COMPARE_WITH_TIMEOUT(child.state(), QProcess::NotRunning, 20000);
+        const QByteArray output = child.readAllStandardOutput() + child.readAllStandardError();
+        QVERIFY2(child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0, output.constData());
+        return;
+    }
+
+    Fooyin::FySettings settings;
+    QVERIFY(settings.fileName().startsWith(qEnvironmentVariable("XDG_CONFIG_HOME") + u'/'));
+    settings.setValue(AttemptTimeoutKey, 1000);
+    settings.setValue(MaxAttemptsKey, 2);
+    settings.setValue(AttemptCooldownKey, 13000);
+    settings.sync();
+    BandcampResolutionServiceDependencies dependencies;
+    dependencies.attemptPolicy = []() {
+        Fooyin::FySettings current;
+        const auto values = loadBandcampSettings(current);
+        return BandcampAttemptPolicy{values.attemptTimeoutMs, values.maxAttempts, values.attemptCooldownMs};
+    };
+    PlaybackFixture fixture{1, {}, nullptr, nullptr, std::move(dependencies)};
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    int calls        = 0;
+    fixture.network->setResponder([&](const QNetworkRequest&) {
+        if(++calls == 1) {
+            return FakeResponse{.status = 503};
+        }
+        return FakeResponse{
+            .body = albumPage(R"({"type":"album","id":40,"title":"Parent"})", {playbackEntry(456, now + 7'200'000)})};
+    });
+    const auto track = playbackTrack(now - 60'000);
+    auto bridge      = fixture.bridge;
+    auto work        = std::async(std::launch::async, [bridge, track]() { return bridge->prepare(track, {}); });
+    QTRY_COMPARE_WITH_TIMEOUT(fixture.network->requested.size(), 1, 3000);
+    const auto page  = parseBandcampPageUrl(AlbumUrl);
+    const auto other = std::get<BandcampOperationAccepted>(fixture.service->submit({page})).id;
+    std::optional<BandcampResolutionOutcome> otherOutcome;
+    connect(fixture.service.get(), &BandcampResolutionService::scopeResolved, fixture.service.get(),
+            [&](const BandcampScopeResult& result) {
+                if(result.operationId == other) {
+                    otherOutcome = result.outcome;
+                }
+            });
+    QTRY_VERIFY_WITH_TIMEOUT(work.wait_for(std::chrono::milliseconds{0}) == std::future_status::ready, 15000);
     QVERIFY(std::holds_alternative<BandcampPlaybackBridge::Failure>(work.get()));
     QCOMPARE(fixture.network->requested.size(), 1);
+    QTRY_VERIFY_WITH_TIMEOUT(otherOutcome.has_value(), 5000);
+    QVERIFY(std::holds_alternative<ResolutionSuccess<BandcampResolvedData>>(*otherOutcome));
+    QCOMPARE(fixture.network->requested.size(), 2);
 }
 
 void PlaybackTests::hostSchemeSelectionAndBoundedSameUrlReopen()

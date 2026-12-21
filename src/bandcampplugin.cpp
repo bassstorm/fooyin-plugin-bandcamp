@@ -73,8 +73,13 @@ void openReleasePages(const QList<QUrl>& urls)
 
 void BandcampPlugin::initialise(const CorePluginContext& context)
 {
-    m_network          = context.networkAccess;
-    m_service          = new BandcampResolutionService(m_network.get(), this);
+    m_network = context.networkAccess;
+    BandcampResolutionServiceDependencies resolutionDependencies;
+    resolutionDependencies.attemptPolicy
+        = [settings = std::make_shared<FySettings>(), reader = std::make_shared<BandcampAttemptPolicyReader>()]() {
+              return reader->read(*settings);
+          };
+    m_service          = new BandcampResolutionService(m_network.get(), this, std::move(resolutionDependencies));
     m_remoteIo         = new Fooyin::RemoteIoService(context.networkAccess, context.settingsManager, this);
     m_streamProbe      = new BandcampStreamProbe(context.audioLoader, m_remoteIo, this);
     m_libraryGateway   = new BandcampLibraryGateway{fooyinLibraryApi(context.library, context.playlistHandler), this};

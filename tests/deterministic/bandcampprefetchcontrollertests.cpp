@@ -370,70 +370,56 @@ void PrefetchControllerTests::clearedUpcomingDoesNotResume()
 void PrefetchControllerTests::overlapOrderingsRemainIndependent()
 {
     for(const bool prefetchFirst : {true, false}) {
-        for(const bool longFirst : {false, true}) {
-            const qint64 nowMs = (QDateTime::currentMSecsSinceEpoch() / 1000) * 1000;
-            FakeNetworkManager network;
-            BandcampResolutionService service{&network};
-            PrefetchLibrary library;
-            Fooyin::Track announced = staleTrack(502, nowMs);
-            announced.setId(910);
-            library.residents = {announced};
-            int responseIndex = 0;
-            network.setResponder([&responseIndex, nowMs](const QNetworkRequest&) {
-                const int index = responseIndex++;
-                return FakeResponse{.body         = albumPage(R"({"type":"album","id":40,"title":"Parent"})",
-                                                              {entry(502, nowMs + (index == 0 ? 7'200'000 : 10'800'000),
-                                                             index == 0 ? u"short"_s : u"long"_s)}),
-                                    .holdDelivery = true};
-            });
-            auto handoff = std::make_shared<BandcampTransportHandoff>();
-            BandcampLibraryGateway gateway{library.api};
-            BandcampSettings settings;
-            BandcampPrefetchController controller{
-                &service, &gateway, handoff, nullptr, [&settings]() { return settings; }, []() { return false; },
-                nullptr,  0};
-            QVERIFY(setAutoTransitions(&controller, true));
-            QVERIFY(setPlayState(&controller, Fooyin::Player::PlayState::Playing));
-            BandcampPlaybackPreparation foreground{&service,    announced, {},     library.api,
-                                                   &controller, &gateway,  handoff};
-            int foregroundPrepared = 0;
-            connect(&foreground, &BandcampPlaybackPreparation::prepared, &foreground,
-                    [&](const QString&) { ++foregroundPrepared; });
+        const qint64 nowMs = (QDateTime::currentMSecsSinceEpoch() / 1000) * 1000;
+        FakeNetworkManager network;
+        BandcampResolutionService service{&network};
+        PrefetchLibrary library;
+        Fooyin::Track announced = staleTrack(502, nowMs);
+        announced.setId(910);
+        library.residents = {announced};
+        network.setResponder([nowMs](const QNetworkRequest&) {
+            return FakeResponse{.body         = albumPage(R"({"type":"album","id":40,"title":"Parent"})",
+                                                          {entry(502, nowMs + 7'200'000, u"shared"_s)}),
+                                .holdDelivery = true};
+        });
+        auto handoff = std::make_shared<BandcampTransportHandoff>();
+        BandcampLibraryGateway gateway{library.api};
+        BandcampSettings settings;
+        BandcampPrefetchController controller{
+            &service, &gateway, handoff, nullptr, [&settings]() { return settings; }, []() { return false; },
+            nullptr,  0};
+        QVERIFY(setAutoTransitions(&controller, true));
+        QVERIFY(setPlayState(&controller, Fooyin::Player::PlayState::Playing));
+        BandcampPlaybackPreparation foreground{&service, announced, {}, library.api, &controller, &gateway, handoff};
+        int foregroundPrepared = 0;
+        int foregroundFinished = 0;
+        connect(&foreground, &BandcampPlaybackPreparation::prepared, &foreground,
+                [&](const QString&) { ++foregroundPrepared; });
+        connect(&foreground, &BandcampPlaybackPreparation::finished, &foreground, [&]() { ++foregroundFinished; });
 
-            if(prefetchFirst) {
-                QVERIFY(announce(&controller, upcoming(announced, 1)));
-                QTRY_COMPARE(network.requested.size(), 1);
-                foreground.start(nowMs);
-            }
-            else {
-                foreground.start(nowMs);
-                QTRY_COMPARE(network.requested.size(), 1);
-                QVERIFY(announce(&controller, upcoming(announced, 1)));
-            }
-            QTRY_COMPARE(network.requested.size(), 2);
-            const qsizetype firstReply  = longFirst ? 1 : 0;
-            const qsizetype secondReply = longFirst ? 0 : 1;
-            QVERIFY(network.replies().at(firstReply));
-            network.replies().at(firstReply)->releaseDelivery();
-            QTRY_VERIFY(handoff->find(502, nowMs, 60'000));
-            QTRY_COMPARE(library.writeCalls, 1);
-            library.finishWrite(0);
-            library.residents = library.writes.at(0);
-            QVERIFY(network.replies().at(secondReply));
-            network.replies().at(secondReply)->releaseDelivery();
-            QTRY_COMPARE(foregroundPrepared, 1);
-            QTRY_COMPARE(network.requested.size(), 2);
-            QTRY_COMPARE(handoff->find(502, nowMs, 60'000),
-                         std::optional<QString>{stream(nowMs + 10'800'000, u"long"_s)});
-            if(longFirst) {
-                QTest::qWait(20);
-                QCOMPARE(library.writeCalls, 1);
-            }
-            else {
-                QTRY_COMPARE(library.writeCalls, 2);
-                library.finishWrite(1);
-            }
+        if(prefetchFirst) {
+            QVERIFY(announce(&controller, upcoming(announced, 1)));
+            QTRY_COMPARE(network.requested.size(), 1);
+            foreground.start(nowMs);
         }
+        else {
+            foreground.start(nowMs);
+            QTRY_COMPARE(network.requested.size(), 1);
+            QVERIFY(announce(&controller, upcoming(announced, 1)));
+        }
+        QTest::qWait(50);
+        QCOMPARE(network.requested.size(), 1);
+        network.releaseHeldResponses();
+        QTRY_VERIFY(handoff->find(502, nowMs, 60'000));
+        QTRY_COMPARE(library.writeCalls, 1);
+        library.residents = library.writes.at(0);
+        library.finishWrite(0);
+        QTRY_COMPARE(foregroundPrepared, 1);
+        QTRY_COMPARE(library.snapshotCalls, 2);
+        QTRY_COMPARE(foregroundFinished, 1);
+        QCOMPARE(library.writeCalls, 1);
+        QCOMPARE(network.requested.size(), 1);
+        QTRY_COMPARE(handoff->find(502, nowMs, 60'000), std::optional<QString>{stream(nowMs + 7'200'000, u"shared"_s)});
     }
 }
 

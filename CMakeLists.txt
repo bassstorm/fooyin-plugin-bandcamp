@@ -42,6 +42,9 @@ add_library(bandcamp_core STATIC
     src/bandcampmodel.h
     src/bandcamporchestrator.cpp
     src/bandcamporchestrator.h
+    src/bandcamppageloads.cpp
+    src/bandcamppageloads_p.h
+    src/bandcampworkerdelivery_p.h
     src/bandcampreleaseresolver.cpp
     src/bandcampreleaseresolver.h
     src/bandcampassembly.cpp

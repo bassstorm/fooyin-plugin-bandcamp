@@ -36,15 +36,11 @@ using namespace Qt::StringLiterals;
 
 namespace Fooyin::Bandcamp {
 namespace {
-// Playback is waiting on a user action, so each page gets a single attempt. The user's attempt timeout still applies,
-// but no retry follows, so cooldowns never run.
-constexpr int PlaybackAttemptsPerPage = 1;
-constexpr auto ReopenDelay            = std::chrono::milliseconds{100};
+constexpr auto ReopenDelay = std::chrono::milliseconds{100};
 // Stream open and decoder init after the stream URL is known.
 constexpr int DecoderInitTimeoutMs = 10'000;
 
-// The track page and its parent album page are fetched at most once each, before the stream URL is known.
-// The library write runs after playback is prepared, so it is not part of this budget.
+// Preserve the existing waiter budget for preparation and decoder initialization.
 constexpr int playbackWaiterBudgetMs(int attemptTimeoutMs)
 {
     return 2 * attemptTimeoutMs + DecoderInitTimeoutMs;
@@ -150,9 +146,8 @@ void beginPreparation(const std::shared_ptr<BandcampPlaybackBridge::State>& stat
     FySettings settings;
     const auto loaded        = loadBandcampSettings(settings);
     OperationOptions options = makeOperationOptions(loaded);
-    options.maxAttempts      = PlaybackAttemptsPerPage;
-    const auto deadline      = std::chrono::steady_clock::now()
-                        + std::chrono::milliseconds{playbackWaiterBudgetMs(options.attemptTimeoutMs)};
+    const auto deadline
+        = std::chrono::steady_clock::now() + std::chrono::milliseconds{playbackWaiterBudgetMs(loaded.attemptTimeoutMs)};
     {
         const std::scoped_lock lock{waiter->mutex};
         if(state->shuttingDown.load(std::memory_order_acquire)) {
