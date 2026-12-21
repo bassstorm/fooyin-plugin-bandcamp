@@ -15,6 +15,9 @@
     "mounts": [
         "source=${localEnv:SSH_AUTH_SOCK},target=/ssh-agent,type=bind"
     ],
+    "runArgs": [
+        "--add-host=host.docker.internal:host-gateway"
+    ],
     "remoteEnv": {
         "SSH_AUTH_SOCK": "/ssh-agent"
     }
