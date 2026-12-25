@@ -54,7 +54,8 @@ public:
 private:
     void trackDialog(QDialog* dialog);
     void showAddUrlDialog();
-    void onUrlsSubmitted(const QList<BandcampPageUrl>& urls, bool forceNewPlaylist);
+    void onUrlsSubmitted(const QList<BandcampPageUrl>& urls, bool forceNewPlaylist,
+                         BandcampAlbumAdmissionMode albumMode);
     void refreshSelectedTracks(const Fooyin::TrackList& tracks);
     [[nodiscard]] bool operationRunning() const;
     void showOperationRunningMessage();

@@ -4,11 +4,20 @@
 
 #include <QThread>
 #include <QTimer>
+#include <QUrl>
 
 #include <memory>
 #include <utility>
 
 namespace Fooyin::Bandcamp {
+namespace {
+// Only a whole album can be incomplete: a resolved single track has no declared sibling set to compare against.
+const BandcampAlbum* admittedAlbum(const BandcampScopeResult& scope)
+{
+    const auto* success = std::get_if<ResolutionSuccess<BandcampResolvedData>>(&scope.outcome);
+    return success ? std::get_if<BandcampAlbum>(&success->value) : nullptr;
+}
+} // namespace
 BandcampImportController::BandcampImportController(BandcampOperationId operationId,
                                                    QList<BandcampPageUrl> submittedPages, bool forceNewPlaylist,
                                                    Fooyin::UId selectedPlaylistId, FooyinLibraryApi libraryApi,
@@ -330,9 +339,14 @@ void BandcampImportController::onPipelineJobFinished(const ImportJob& job)
     QString fatalReason;
     bool logFatalReason = true;
     switch(job.stage) {
-        case ImportJobStage::Completed:
+        case ImportJobStage::Completed: {
             ++m_added;
+            const BandcampAlbum* album = admittedAlbum(job.scope);
+            if(album && album->tracks.size() < album->metadata.trackTotal) {
+                ++m_incomplete;
+            }
             break;
+        }
         case ImportJobStage::Failed:
             ++m_failed;
             if(job.admissionFailure) {
@@ -472,11 +486,17 @@ void BandcampImportController::finishIfReady()
         return;
     }
     m_finished = true;
-    const BandcampImportSummary summary{m_operationId, m_added,      m_failed,
-                                        m_cancelled,   m_stopReason, m_createdPlaylistId};
+    const BandcampImportSummary summary{.operationId       = m_operationId,
+                                        .added             = m_added,
+                                        .incomplete        = m_incomplete,
+                                        .failed            = m_failed,
+                                        .cancelled         = m_cancelled,
+                                        .stopReason        = m_stopReason,
+                                        .createdPlaylistId = m_createdPlaylistId};
     qCInfo(BANDCAMP_UI).noquote() << formatTraceEvent(
         CorrelationContext{}, QStringLiteral("import_completed"),
         {DiagnosticField::number(QStringLiteral("succeeded"), summary.added),
+         DiagnosticField::number(QStringLiteral("incomplete"), summary.incomplete),
          DiagnosticField::number(QStringLiteral("failed"), summary.failed),
          DiagnosticField::number(QStringLiteral("cancelled"), summary.cancelled)});
     emit finished(summary);

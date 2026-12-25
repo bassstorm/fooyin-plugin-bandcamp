@@ -40,6 +40,21 @@ enum class BandcampDiscographyOrder : int
     Descending,
 };
 
+[[nodiscard]] inline QString discographyOrderName(BandcampDiscographyOrder order)
+{
+    switch(order) {
+        case BandcampDiscographyOrder::Unsorted:
+            return QStringLiteral("unsorted");
+        case BandcampDiscographyOrder::Ascending:
+            return QStringLiteral("ascending");
+        case BandcampDiscographyOrder::Descending:
+            return QStringLiteral("descending");
+        case BandcampDiscographyOrder::Default:
+            break;
+    }
+    return QStringLiteral("default");
+}
+
 struct BandcampSettings
 {
     int parallelism{DefaultParallelism};

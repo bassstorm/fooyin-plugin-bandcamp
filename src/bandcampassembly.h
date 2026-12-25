@@ -28,6 +28,8 @@ struct AlbumAdmission
     BandcampAlbum album;
     AlbumMetadataProvenance metadataProvenance;
     QList<TrackMetadataProvenance> trackProvenance;
+    // True only when every declared member was admitted, so sibling-wide refinement stays safe.
+    bool completeSiblingSet{false};
     CorrelationContext correlation;
 };
 
@@ -56,8 +58,11 @@ using ParentRequirement = std::variant<StandaloneParentEvidence, RequiredAlbumPa
 
 ParentRequirement classifyParentEvidence(const TrackPageCandidate& candidate, CorrelationContext context = {});
 
+// In Strict mode the album is all-or-nothing. In Relaxed mode a declared child that fails required validation is
+// discarded and the album is still admitted when at least one child survives.
 ResolutionOutcome<AlbumAdmission> admitAlbum(const AlbumCandidate& candidate, CorrelationContext context = {},
-                                             const std::atomic_bool* stop = nullptr);
+                                             BandcampAlbumAdmissionMode mode = BandcampAlbumAdmissionMode::Strict,
+                                             const std::atomic_bool* stop    = nullptr);
 ResolutionOutcome<TrackAdmission> admitStandaloneTrack(const TrackPageCandidate& candidate,
                                                        CorrelationContext context   = {},
                                                        const std::atomic_bool* stop = nullptr);

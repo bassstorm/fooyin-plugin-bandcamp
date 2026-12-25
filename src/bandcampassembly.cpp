@@ -32,16 +32,12 @@ std::optional<ResolutionFailure> validateRequired(const CandidateField<T>& field
                                                   qint64 trackId = 0)
 {
     if(field.state == FieldState::Missing) {
-        ResolutionFailure result = failure(ResolutionErrorCode::RequiredFieldMissing, ResolutionStage::Admit, url,
-                                           trackId, name, QStringLiteral("required field is missing"));
-        result.error.value       = QStringLiteral("null");
-        return result;
+        return failure(ResolutionErrorCode::RequiredFieldMissing, ResolutionStage::Admit, url, trackId, name,
+                       QStringLiteral("required field is missing"));
     }
     if(!field.isUsable()) {
-        ResolutionFailure result = failure(ResolutionErrorCode::InvalidField, ResolutionStage::Admit, url, trackId,
-                                           name, QStringLiteral("required field is invalid"));
-        result.error.value       = QStringLiteral("invalid");
-        return result;
+        return failure(ResolutionErrorCode::InvalidField, ResolutionStage::Admit, url, trackId, name,
+                       QStringLiteral("required field is invalid"));
     }
     return std::nullopt;
 }
@@ -196,6 +192,33 @@ TrackCandidate selectedTrack(const TrackCandidate& parentChild, const TrackPageC
     return result;
 }
 
+// Relaxed album admission drops one declared child. The reason is diagnostic-only and never carries page content.
+void logAlbumMemberDiscarded(const CorrelationContext& context, const TrackCandidate& child, qsizetype position,
+                             const ResolutionFailure& failure)
+{
+    if(!BANDCAMP_TRACKS().isDebugEnabled()) {
+        return;
+    }
+    // A usable ID correlates the member exactly like an admitted one; without it the declared position does.
+    CorrelationContext member = context;
+    QList<DiagnosticField> fields;
+    if(child.id.isUsable()) {
+        member = member.withTrack(child.id.value);
+    }
+    else {
+        fields.append(DiagnosticField::number(QStringLiteral("index"),
+                                              child.declaredIndex >= 0 ? child.declaredIndex : position));
+    }
+    if(child.trackNumber.isUsable() && child.trackNumber.value > 0) {
+        fields.append(DiagnosticField::number(QStringLiteral("num"), child.trackNumber.value));
+    }
+    if(!failure.error.field.isEmpty()) {
+        fields.append(DiagnosticField::text(QStringLiteral("field"), failure.error.field));
+    }
+    fields.append(DiagnosticField::text(QStringLiteral("reason"), failure.error.reason));
+    qCDebug(BANDCAMP_TRACKS).noquote() << formatTraceEvent(member, QStringLiteral("discarded"), fields);
+}
+
 } // namespace
 
 ParentRequirement classifyParentEvidence(const TrackPageCandidate& candidate, CorrelationContext context)
@@ -259,7 +282,7 @@ ParentRequirement classifyParentEvidence(const TrackPageCandidate& candidate, Co
 }
 
 ResolutionOutcome<AlbumAdmission> admitAlbum(const AlbumCandidate& candidate, CorrelationContext context,
-                                             const std::atomic_bool* stop)
+                                             BandcampAlbumAdmissionMode mode, const std::atomic_bool* stop)
 {
     if(stop && stop->load(std::memory_order_relaxed)) {
         return ResolutionCancelled{};
@@ -283,6 +306,31 @@ ResolutionOutcome<AlbumAdmission> admitAlbum(const AlbumCandidate& candidate, Co
                                  QStringLiteral("members"), QStringLiteral("album declares no tracks")),
                          candidate.id.value);
     }
+
+    const bool relaxed = mode == BandcampAlbumAdmissionMode::Relaxed;
+    // One set serves both modes: relaxed fills it up front to reject duplicates before any filtering, strict fills it
+    // while admitting, so the two never hold the same children.
+    QSet<qint64> trackIds;
+    if(relaxed) {
+        // A duplicate usable ID stays fatal even when one of the two children would otherwise be discarded, so every
+        // declared usable ID is compared before any filtering happens.
+        for(const TrackCandidate& child : candidate.tracks) {
+            if(stop && stop->load(std::memory_order_relaxed)) {
+                return ResolutionCancelled{};
+            }
+            if(!child.id.isUsable()) {
+                continue;
+            }
+            if(trackIds.contains(child.id.value)) {
+                return withAlbum(failure(ResolutionErrorCode::RelationshipUnresolved, ResolutionStage::Admit, sourceUrl,
+                                         child.id.value, QStringLiteral("track.id"),
+                                         QStringLiteral("duplicate child ID in declared album membership")),
+                                 candidate.id.value);
+            }
+            trackIds.insert(child.id.value);
+        }
+    }
+
     AlbumAdmission admission;
     admission.album.metadata     = makeAlbumMetadata(candidate, sourceUrl);
     admission.correlation        = context;
@@ -290,29 +338,48 @@ ResolutionOutcome<AlbumAdmission> admitAlbum(const AlbumCandidate& candidate, Co
     admission.album.tracks.reserve(candidate.tracks.size());
     admission.trackProvenance.reserve(candidate.tracks.size());
 
-    QSet<qint64> trackIds;
-    for(const TrackCandidate& child : candidate.tracks) {
+    for(qsizetype position = 0; position < candidate.tracks.size(); ++position) {
+        const TrackCandidate& child = candidate.tracks.at(position);
         if(stop && stop->load(std::memory_order_relaxed)) {
             return ResolutionCancelled{};
         }
         const qint64 id = child.id.isUsable() ? child.id.value : 0;
         if(auto error = validateTrackRequired(child, sourceUrl, id)) {
-            return withAlbum(*error, candidate.id.value);
+            if(!relaxed) {
+                return withAlbum(*error, candidate.id.value);
+            }
+            logAlbumMemberDiscarded(context, child, position, *error);
+            continue;
         }
-        if(trackIds.contains(id)) {
-            return withAlbum(failure(ResolutionErrorCode::RelationshipUnresolved, ResolutionStage::Admit, sourceUrl, id,
-                                     QStringLiteral("track.id"),
-                                     QStringLiteral("duplicate child ID in declared album membership")),
-                             candidate.id.value);
+        if(!relaxed) {
+            if(trackIds.contains(id)) {
+                return withAlbum(failure(ResolutionErrorCode::RelationshipUnresolved, ResolutionStage::Admit, sourceUrl,
+                                         id, QStringLiteral("track.id"),
+                                         QStringLiteral("duplicate child ID in declared album membership")),
+                                 candidate.id.value);
+            }
+            trackIds.insert(id);
         }
-        trackIds.insert(id);
         if(auto error
            = validateRequired(child.streamUrl, QStringLiteral("track.streamUrl"), sourceUrl, child.id.value)) {
-            return withAlbum(*error, candidate.id.value);
+            if(!relaxed) {
+                return withAlbum(*error, candidate.id.value);
+            }
+            logAlbumMemberDiscarded(context, child, position, *error);
+            continue;
         }
         admission.album.tracks.append(makeTrack(child, admission.album.metadata.sourceUrl));
         admission.trackProvenance.append(trackProvenance(child));
     }
+    if(admission.album.tracks.isEmpty()) {
+        return withAlbum(failure(ResolutionErrorCode::NoResolvableTracks, ResolutionStage::Admit, sourceUrl, 0,
+                                 QStringLiteral("album.members"),
+                                 QStringLiteral("no declared album member could be admitted")),
+                         candidate.id.value);
+    }
+    // `trackTotal` remains the declared member count, so the admitted count decides whether the sibling set is
+    // complete enough for sibling-wide refinement.
+    admission.completeSiblingSet = admission.album.tracks.size() == candidate.tracks.size();
     return ResolutionSuccess<AlbumAdmission>{std::move(admission)};
 }
 

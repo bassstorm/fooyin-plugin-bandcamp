@@ -56,6 +56,8 @@ struct BandcampImportSummary
 {
     BandcampOperationId operationId{0};
     qsizetype added{0};
+    // Subset of `added`: whole albums imported with at least one declared member discarded.
+    qsizetype incomplete{0};
     qsizetype failed{0};
     qsizetype cancelled{0};
     QString stopReason;
@@ -136,6 +138,7 @@ private:
     qsizetype m_probeTotalWork{0};
     qsizetype m_totalWork{0};
     qsizetype m_added{0};
+    qsizetype m_incomplete{0};
     qsizetype m_failed{0};
     qsizetype m_cancelled{0};
     qsizetype m_committedCount{0};

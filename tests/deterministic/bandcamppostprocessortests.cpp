@@ -50,6 +50,22 @@ TrackCandidate child(qint64 id, QString title, QString stream = ChildStream)
     return candidate;
 }
 
+QList<TrackCandidate> sixChildren()
+{
+    QList<TrackCandidate> children;
+    for(qint64 id = 1; id <= 6; ++id) {
+        TrackCandidate candidate = child(id, QString::number(id) + u" Song"_s);
+        candidate.declaredIndex  = id - 1;
+        children.append(candidate);
+    }
+    return children;
+}
+
+void brokenStream(TrackCandidate& childTrack)
+{
+    childTrack.streamUrl = CandidateField<QString>::missing();
+}
+
 TrackPageCandidate trackPage(qint64 id = 1)
 {
     TrackPageCandidate page;
@@ -205,6 +221,220 @@ private slots:
         QCOMPARE(failure(result)->code, ResolutionErrorCode::RequiredFieldMissing);
         QCOMPARE(failure(result)->trackId, qint64{2});
         QCOMPARE(failure(result)->field, u"track.streamUrl"_s);
+    }
+
+    void relaxedAlbumAdmitsOneTrackOfSix()
+    {
+        auto album = albumCandidate(40, u"Release"_s, sixChildren());
+        for(qsizetype i = 1; i < album.tracks.size(); ++i) {
+            brokenStream(album.tracks[i]);
+        }
+
+        const auto result = admitAlbum(album, {}, BandcampAlbumAdmissionMode::Relaxed);
+        QVERIFY(isSuccess(result));
+        const auto& admitted = std::get<ResolutionSuccess<AlbumAdmission>>(result).value;
+        QCOMPARE(admitted.album.tracks.size(), qsizetype{1});
+        QCOMPARE(admitted.album.tracks.first().id, qint64{1});
+        QCOMPARE(admitted.album.metadata.trackTotal, 6);
+        QVERIFY(!admitted.completeSiblingSet);
+    }
+
+    void relaxedAlbumFailsWhenNoTrackOfSixSurvives()
+    {
+        auto album = albumCandidate(40, u"Release"_s, sixChildren());
+        for(TrackCandidate& childTrack : album.tracks) {
+            brokenStream(childTrack);
+        }
+
+        const auto result = admitAlbum(album, {}, BandcampAlbumAdmissionMode::Relaxed);
+        QVERIFY(!isSuccess(result));
+        QCOMPARE(failure(result)->code, ResolutionErrorCode::NoResolvableTracks);
+        QCOMPARE(failure(result)->field, u"album.members"_s);
+        QCOMPARE(failure(result)->reason, u"no declared album member could be admitted"_s);
+    }
+
+    void relaxedSingleTrackAlbumAcceptsOneOfOneAndRejectsZeroOfOne()
+    {
+        auto album          = albumCandidate(40, u"Release"_s, {child(1, u"One"_s)});
+        const auto accepted = admitAlbum(album, {}, BandcampAlbumAdmissionMode::Relaxed);
+        QVERIFY(isSuccess(accepted));
+        QVERIFY(std::get<ResolutionSuccess<AlbumAdmission>>(accepted).value.completeSiblingSet);
+
+        brokenStream(album.tracks[0]);
+        const auto rejected = admitAlbum(album, {}, BandcampAlbumAdmissionMode::Relaxed);
+        QVERIFY(!isSuccess(rejected));
+        QCOMPARE(failure(rejected)->code, ResolutionErrorCode::NoResolvableTracks);
+        QCOMPARE(failure(rejected)->field, u"album.members"_s);
+    }
+
+    void relaxedAlbumDiscardsEachInvalidChildCategory()
+    {
+        auto album                  = albumCandidate(40, u"Release"_s, sixChildren());
+        album.tracks[0].recordState = FieldState::Invalid;
+        album.tracks[1].id          = CandidateField<qint64>::missing();
+        album.tracks[2].title       = CandidateField<QString>::invalid();
+        album.tracks[3].streamUrl   = CandidateField<QString>::missing();
+        album.tracks[4].streamUrl   = CandidateField<QString>::invalid();
+
+        const auto result = admitAlbum(album, {}, BandcampAlbumAdmissionMode::Relaxed);
+        QVERIFY(isSuccess(result));
+        const auto& admitted = std::get<ResolutionSuccess<AlbumAdmission>>(result).value;
+        QCOMPARE(admitted.album.tracks.size(), qsizetype{1});
+        QCOMPARE(admitted.album.tracks.first().id, qint64{6});
+        QCOMPARE(admitted.album.metadata.trackTotal, 6);
+        QVERIFY(!admitted.completeSiblingSet);
+    }
+
+    void relaxedAlbumKeepsDeclaredOrderAndAlignedProvenance()
+    {
+        auto album                             = albumCandidate(40, u"Release"_s, sixChildren());
+        album.tracks[2].trackNumber.provenance = FieldProvenance::Derived;
+        brokenStream(album.tracks[4]);
+
+        const auto result = admitAlbum(album, {}, BandcampAlbumAdmissionMode::Relaxed);
+        QVERIFY(isSuccess(result));
+        const auto& admitted = std::get<ResolutionSuccess<AlbumAdmission>>(result).value;
+        QStringList ids;
+        for(const BandcampTrack& track : admitted.album.tracks) {
+            ids.append(QString::number(track.id));
+        }
+        QCOMPARE(ids, (QStringList{u"1"_s, u"2"_s, u"3"_s, u"4"_s, u"6"_s}));
+        QCOMPARE(admitted.trackProvenance.size(), admitted.album.tracks.size());
+        // Index 2 of the declared set is the third admitted child, and its provenance stayed aligned.
+        QCOMPARE(admitted.trackProvenance.at(2).trackNumber, FieldProvenance::Derived);
+        QCOMPARE(admitted.trackProvenance.at(4).trackNumber, FieldProvenance::Explicit);
+    }
+
+    void relaxedAlbumTreatsDuplicateUsableIdsAsFatalEvenWhenDiscarded()
+    {
+        auto album = albumCandidate(40, u"Release"_s, sixChildren());
+        brokenStream(album.tracks[1]);
+        brokenStream(album.tracks[4]);
+        album.tracks[4].id = explicitValue(qint64{2});
+
+        const auto result = admitAlbum(album, {}, BandcampAlbumAdmissionMode::Relaxed);
+        QVERIFY(!isSuccess(result));
+        QCOMPARE(failure(result)->code, ResolutionErrorCode::RelationshipUnresolved);
+        QCOMPARE(failure(result)->field, u"track.id"_s);
+    }
+
+    void strictAlbumKeepsFirstErrorPrecedenceAmongRelaxedCandidates()
+    {
+        auto album            = albumCandidate(40, u"Release"_s, sixChildren());
+        album.tracks[0].title = CandidateField<QString>::missing();
+        brokenStream(album.tracks[2]);
+
+        const auto result = admitAlbum(album);
+        QVERIFY(!isSuccess(result));
+        QCOMPARE(failure(result)->code, ResolutionErrorCode::RequiredFieldMissing);
+        QCOMPARE(failure(result)->trackId, qint64{1});
+        QCOMPARE(failure(result)->field, u"track.title"_s);
+    }
+
+    void emptyAlbumAndAllDiscardedAlbumReportDistinctErrors()
+    {
+        const auto empty = admitAlbum(albumCandidate());
+        QVERIFY(!isSuccess(empty));
+        QCOMPARE(failure(empty)->code, ResolutionErrorCode::NoResolvableTracks);
+        QCOMPARE(failure(empty)->field, u"members"_s);
+        QCOMPARE(failure(empty)->reason, u"album declares no tracks"_s);
+
+        auto album = albumCandidate(40, u"Release"_s, sixChildren());
+        for(TrackCandidate& childTrack : album.tracks) {
+            brokenStream(childTrack);
+        }
+        const auto discarded = admitAlbum(album, {}, BandcampAlbumAdmissionMode::Relaxed);
+        QVERIFY(!isSuccess(discarded));
+        QCOMPARE(failure(discarded)->field, u"album.members"_s);
+        QCOMPARE(failure(discarded)->reason, u"no declared album member could be admitted"_s);
+    }
+
+    void relaxedAlbumDiscardsAreLoggedOncePerMember()
+    {
+        LogCapture capture(u"fy.bandcamp.tracks.debug=true"_s);
+        auto album = albumCandidate(40, u"Release"_s, sixChildren());
+        for(qsizetype i = 0; i < album.tracks.size(); ++i) {
+            album.tracks[i].trackNumber = explicitValue(static_cast<qint64>(i + 1));
+        }
+        album.tracks[1].id = CandidateField<qint64>::missing();
+        brokenStream(album.tracks[3]);
+
+        const auto result = admitAlbum(album, {}, BandcampAlbumAdmissionMode::Relaxed);
+        QVERIFY(isSuccess(result));
+
+        QStringList discarded;
+        for(const auto& log : capturedLogs()) {
+            if(log.message.contains(u" discarded "_s)) {
+                discarded.append(log.message);
+            }
+        }
+        // A discarded member correlates and reads exactly like an admitted one, with its declared number.
+        QCOMPARE(discarded, (QStringList{
+                                u"album=40 discarded index=1 num=2 field=track.id reason=\"required field is "
+                                u"missing\""_s,
+                                u"album=40 track=4 discarded num=4 field=track.streamUrl reason=\"required field is "
+                                u"missing\""_s,
+                            }));
+    }
+
+    void relaxedAlbumDiscardFallsBackToDeclaredPositionWhenIndexIsUnknown()
+    {
+        // Candidates that never came from a parsed row carry no declared index, so the discard record has to
+        // identify the member by its position inside the declared set instead of logging -1.
+        LogCapture capture(u"fy.bandcamp.tracks.debug=true"_s);
+        auto first         = child(1, u"First"_s);
+        auto second        = child(2, u"Second"_s);
+        second.id          = CandidateField<qint64>::missing();
+        second.trackNumber = explicitValue(qint64{2});
+        QCOMPARE(first.declaredIndex, qsizetype{-1});
+
+        const auto result
+            = admitAlbum(albumCandidate(40, u"Release"_s, {first, second}), {}, BandcampAlbumAdmissionMode::Relaxed);
+        QVERIFY(isSuccess(result));
+
+        QStringList discarded;
+        for(const auto& log : capturedLogs()) {
+            if(log.message.contains(u" discarded "_s)) {
+                discarded.append(log.message);
+            }
+        }
+        // Without an ID the declared position leads, so the member stays identifiable inside the declared set.
+        QCOMPARE(discarded, (QStringList{u"album=40 discarded index=1 num=2 field=track.id reason=\"required field is "
+                                         u"missing\""_s}));
+    }
+
+    void relaxedAlbumAndTrackPageDisagreeOnMissingChildTitle()
+    {
+        // The album page declares the selected child without a title, so relaxed album admission discards it...
+        auto parentChild        = child(1, u"_"_s);
+        parentChild.title       = CandidateField<QString>::missing();
+        const auto albumOutcome = admitAlbum(albumCandidate(40, u"Parent"_s, {parentChild, child(2, u"Two"_s)}), {},
+                                             BandcampAlbumAdmissionMode::Relaxed);
+        QVERIFY(isSuccess(albumOutcome));
+        const auto& albumAdmission = std::get<ResolutionSuccess<AlbumAdmission>>(albumOutcome).value;
+        QCOMPARE(albumAdmission.album.tracks.size(), qsizetype{1});
+        QCOMPARE(albumAdmission.album.tracks.first().id, qint64{2});
+
+        // ...while the track page for that same child still admits it from the page title. Album imports never
+        // fetch member track pages, so the two decisions legitimately disagree.
+        auto page           = trackPage(1);
+        page.track.title    = explicitValue(QStringLiteral("Track-page title"));
+        const auto selected = admitAlbumTrack(page, albumCandidate(40, u"Parent"_s, {parentChild, child(2, u"Two"_s)}));
+        QVERIFY(isSuccess(selected));
+        QCOMPARE(std::get<ResolutionSuccess<TrackAdmission>>(selected).value.result.track.title, u"Track-page title"_s);
+    }
+
+    void selectedTrackWithMalformedChildRecordFailsDespiteValidSiblings()
+    {
+        // Valid siblings never rescue an invalid selection: the selected child record itself is malformed.
+        auto selectedChild        = child(1, u"Selected"_s);
+        selectedChild.recordState = FieldState::Invalid;
+        const auto result
+            = admitAlbumTrack(trackPage(1), albumCandidate(40, u"Parent"_s, {selectedChild, child(2, u"Valid"_s)}));
+        QVERIFY(!isSuccess(result));
+        QCOMPARE(failure(result)->code, ResolutionErrorCode::InvalidField);
+        QCOMPARE(failure(result)->field, u"track.id"_s);
+        QCOMPARE(failure(result)->trackId, qint64{1});
     }
 
     void selectedTrackIgnoresMalformedUnrelatedSibling()
@@ -692,6 +922,32 @@ private slots:
         for(qsizetype i = 0; i < admission.album.tracks.size(); ++i) {
             QCOMPARE(admission.album.tracks.at(i).trackNumber, i % 2 == 0 ? 1 : static_cast<int>(i / 2 + 2));
         }
+    }
+
+    void incompleteSiblingSetLeavesMissingNumbersUnrepaired()
+    {
+        auto album = albumCandidate(40, u"Release"_s, sixChildren());
+        for(qsizetype i = 0; i < album.tracks.size(); ++i) {
+            album.tracks[i].trackNumber = explicitValue(qint64{static_cast<int>(i) + 1});
+        }
+        album.tracks[1].trackNumber = CandidateField<qint64>::missing();
+        album.tracks[3].trackNumber = CandidateField<qint64>::missing();
+        brokenStream(album.tracks[5]);
+
+        const auto outcome = admitAlbum(album, {}, BandcampAlbumAdmissionMode::Relaxed);
+        QVERIFY(isSuccess(outcome));
+        auto admission = std::get<ResolutionSuccess<AlbumAdmission>>(outcome).value;
+        postProcessAlbum(admission);
+
+        QCOMPARE(admission.album.tracks.size(), qsizetype{5});
+        QCOMPARE(admission.album.metadata.trackTotal, 6);
+        // Declared numbers are preserved and the two gaps are left alone instead of being renumbered.
+        QList<int> numbers;
+        for(const BandcampTrack& track : admission.album.tracks) {
+            numbers.append(track.trackNumber);
+        }
+        QCOMPARE(numbers, (QList<int>{1, 0, 3, 0, 5}));
+        QVERIFY(!admission.completeSiblingSet);
     }
 
     void trackDateStaysOwnedWhenParentDiffers()

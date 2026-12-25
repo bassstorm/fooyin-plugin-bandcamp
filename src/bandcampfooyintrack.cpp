@@ -42,7 +42,7 @@ BandcampProjectedReleaseTransports projectReleaseTransports(const BandcampResolv
 {
     BandcampProjectedReleaseTransports projected;
     const auto append = [&projected, nowMs](const BandcampTrack& track) {
-        projected.listedTrackIds.insert(track.id);
+        projected.admittedTrackIds.insert(track.id);
         const auto expiry = bandcampStreamExpiryMs(track.streamUrl);
         if(!expiry || *expiry <= nowMs) {
             return;

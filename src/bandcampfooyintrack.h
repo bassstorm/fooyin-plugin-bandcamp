@@ -11,6 +11,7 @@
 #include <QHash>
 #include <QList>
 #include <QSet>
+#include <QString>
 #include <QStringList>
 #include <QUrl>
 
@@ -78,13 +79,17 @@ struct BandcampTransportFailure
 
 using BandcampPersistedTransportResult = std::variant<BandcampPersistedTransport, BandcampTransportFailure>;
 
+// Reason every consumer reports when the resolved release admits no locator for the track it announced.
+inline const QString TrackNotAdmittedReason{QStringLiteral("The track is not available in the resolved release.")};
+
 struct BandcampProjectedReleaseTransports
 {
-    QList<BandcampResolvedTransport> transports; // Usable (valid future expiry) locators in release order.
-    QSet<qint64> listedTrackIds;                 // Every track the release lists, usable or not.
+    QList<BandcampResolvedTransport> transports; // Locators with a valid future expiry, in release order.
+    // Every admitted track ID, including those whose locator has no usable future expiry.
+    QSet<qint64> admittedTrackIds;
     qint64 albumId{0};
 
-    // Returns nullptr when the release doesn't list the track or its stream is unusable.
+    // Returns nullptr when the track was not admitted or its stream is unusable.
     [[nodiscard]] const BandcampResolvedTransport* find(qint64 trackId) const;
 };
 

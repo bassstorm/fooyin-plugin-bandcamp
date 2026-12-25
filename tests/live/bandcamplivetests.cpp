@@ -83,7 +83,7 @@ LiveRun runOperation(const QList<BandcampPageUrl>& pages, bool stopAfterFirstSco
 
     OperationOptions options;
     options.parallelism = 1;
-    run.submission      = service.submit(pages, options);
+    run.submission      = service.submitImport(pages, options);
     if(std::holds_alternative<BandcampOperationAccepted>(run.submission)) {
         watchdog.start();
         loop.exec();

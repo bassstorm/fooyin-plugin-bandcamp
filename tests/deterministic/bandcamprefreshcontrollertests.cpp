@@ -10,6 +10,7 @@
 #include <QPromise>
 #include <QtTest>
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 
@@ -141,7 +142,7 @@ private slots:
     void groupedAlbumAndStandalonePreserveResidents();
     void selectedTrackRefreshWritesStaleSiblingsInOneBatch();
     void selectedTrackAlreadyFresherIsUnchangedWithoutWrite();
-    void atomicReleaseFailureAndMissingId();
+    void relaxedReleaseLookupAdmitsSubsetAndReportsOmittedId();
     void persistedBoundaryFailuresAndUntrustedExpiry();
     void queuedWriteReadsCurrentResidentAndSkipsMissing();
     void failedWriteIsNotUpdated();
@@ -334,7 +335,7 @@ void RefreshTests::selectedTrackAlreadyFresherIsUnchangedWithoutWrite()
     QVERIFY(host.writes.empty());
 }
 
-void RefreshTests::atomicReleaseFailureAndMissingId()
+void RefreshTests::relaxedReleaseLookupAdmitsSubsetAndReportsOmittedId()
 {
     FakeNetworkManager network;
     BandcampResolutionService service{&network};
@@ -350,14 +351,21 @@ void RefreshTests::atomicReleaseFailureAndMissingId()
     Capture result{operation};
     operation.start(now);
     QTRY_COMPARE_WITH_TIMEOUT(result.finishes, 1, 3000);
-    QCOMPARE(result.summary.updated, 1);
-    QCOMPARE(result.summary.failed, 2);
-    QVERIFY(std::any_of(result.outcomes.cbegin(), result.outcomes.cend(), [](const auto& outcome) {
+    // Stream lookup always admits a relaxed subset, so the unplayable sibling no longer fails its whole release.
+    QCOMPARE(result.summary.updated, 2);
+    QCOMPARE(result.summary.failed, 1);
+    QVERIFY(std::none_of(result.outcomes.cbegin(), result.outcomes.cend(), [](const auto& outcome) {
         const auto* error = std::get_if<BandcampRefreshFailure>(&outcome);
         return error && error->cause.has_value();
     }));
-    QCOMPARE(host.writes.size(), std::size_t{1});
-    QCOMPARE(host.writes.front().front().id(), 9);
+    QList<qint64> written;
+    for(const auto& batch : host.writes) {
+        for(const auto& target : batch) {
+            written.append(target.id());
+        }
+    }
+    std::sort(written.begin(), written.end());
+    QCOMPARE(written, (QList<qint64>{7, 9}));
     network.setResponder([now](const auto&) { return FakeResponse{.body = album(now + 7'200'000)}; });
     BandcampRefreshController missing{&service, {resident(99, AlbumUrl, now - 1000)}, {}, host.api};
     Capture missingResult{missing};

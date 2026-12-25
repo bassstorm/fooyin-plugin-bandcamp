@@ -8,6 +8,18 @@
 #include <variant>
 
 namespace Fooyin::Bandcamp {
+// Whether a whole-album scope must admit every declared member (Strict) or may publish a valid subset (Relaxed).
+enum class BandcampAlbumAdmissionMode : quint8
+{
+    Strict,
+    Relaxed,
+};
+
+[[nodiscard]] inline QString albumAdmissionModeName(BandcampAlbumAdmissionMode mode)
+{
+    return mode == BandcampAlbumAdmissionMode::Relaxed ? QStringLiteral("relaxed") : QStringLiteral("strict");
+}
+
 struct BandcampTrack
 {
     qint64 id{0};

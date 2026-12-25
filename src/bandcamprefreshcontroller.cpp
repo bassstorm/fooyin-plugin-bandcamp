@@ -107,7 +107,7 @@ void BandcampRefreshController::start(qint64 nowMs)
             {BandcampRefreshError::SourceUnavailable, QStringLiteral("The release service is unavailable.")});
         return;
     }
-    const BandcampSubmission submission = m_service->submit(pages, m_options);
+    const BandcampSubmission submission = m_service->submitStreamLookup(pages, m_options);
     if(!guard) {
         return;
     }
@@ -150,9 +150,8 @@ void BandcampRefreshController::acceptScope(const BandcampScopeResult& result)
             const auto& error = std::get<ResolutionFailure>(result.outcome).error;
             settle(id, BandcampRefreshFailure{BandcampRefreshError::ResolutionFailed, error.reason, error}, true);
         }
-        else if(!projected.listedTrackIds.contains(id)) {
-            settle(id, BandcampRefreshFailure{BandcampRefreshError::MissingSelectedTrack,
-                                              QStringLiteral("The release no longer lists the selected track.")});
+        else if(!projected.admittedTrackIds.contains(id)) {
+            settle(id, BandcampRefreshFailure{BandcampRefreshError::MissingSelectedTrack, TrackNotAdmittedReason});
         }
         else if(!projected.find(id)) {
             settle(id, BandcampRefreshFailure{BandcampRefreshError::UnusableRefreshedExpiry,

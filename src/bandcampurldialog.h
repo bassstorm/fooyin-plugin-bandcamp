@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bandcampmodel.h"
 #include "bandcampurl.h"
 
 #include <QDialog>
@@ -19,7 +20,7 @@ public:
     explicit BandcampUrlDialog(QWidget* parent = nullptr);
 
 signals:
-    void urlsSubmitted(const QList<BandcampPageUrl>& urls, bool forceNewPlaylist);
+    void urlsSubmitted(const QList<BandcampPageUrl>& urls, bool forceNewPlaylist, BandcampAlbumAdmissionMode albumMode);
 
 private:
     void updateStatus();
@@ -27,6 +28,7 @@ private:
 
     QPlainTextEdit* m_input{nullptr};
     QCheckBox* m_forceNewPlaylist{nullptr};
+    QCheckBox* m_allowIncompleteAlbums{nullptr};
     QLabel* m_status{nullptr};
     QDialogButtonBox* m_buttons{nullptr};
 };

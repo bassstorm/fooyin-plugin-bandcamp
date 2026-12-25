@@ -14,6 +14,7 @@ class BandcampTrackWritePlannerTests : public QObject
 
 private slots:
     void importPreservesResidentsAndOccurrenceOrder();
+    void reimportKeepsResidentTrackTotalAndAppliesDeclaredTotalToNewTracks();
     void importCountsRepeatedNewTracksOnce();
     void importSkipsUnchangedAndIdlessResidents();
     void importRepairsPersistedLossyBitDepth_data();
@@ -63,6 +64,31 @@ void BandcampTrackWritePlannerTests::importPreservesResidentsAndOccurrenceOrder(
     QCOMPARE(plan.output[2].extraProperties().value(BandcampStreamUrlProperty), OtherSignedStream);
     QCOMPARE(plan.output[3].filepath(), plan.output[1].filepath());
     QCOMPARE(resident.extraProperties().value(BandcampStreamUrlProperty), u"https://cdn.example.com/old.mp3?sig=old"_s);
+}
+
+void BandcampTrackWritePlannerTests::reimportKeepsResidentTrackTotalAndAppliesDeclaredTotalToNewTracks()
+{
+    // A resident imported while the release declared eight members keeps that total on re-import.
+    Fooyin::Track resident = makeFooyinTrack(memberTrack(42, u"https://cdn.example.com/old.mp3?sig=old"_s));
+    resident.setId(700);
+    resident.setLibraryId(12);
+
+    // A later relaxed resolution observes a different declared total for the same release.
+    BandcampResolvedTrack existing = memberTrack(42);
+    existing.album->trackTotal     = 3;
+    BandcampResolvedTrack added    = memberTrack(43);
+    added.album->trackTotal        = 3;
+
+    const auto plan = Private::planImport({{existing, {}}, {added, {}}}, {}, {{42, resident}}, false);
+    QCOMPARE(plan.writeTargets.size(), std::size_t{1});
+    QCOMPARE(plan.writeTargets.front().id(), 700);
+    // The resident keeps the total it was imported with rather than the newly declared one.
+    QCOMPARE(plan.writeTargets.front().trackTotal(), u"8"_s);
+    QCOMPARE(plan.output.front().trackTotal(), u"8"_s);
+    // A newly admitted sibling receives the newly declared total.
+    QCOMPARE(plan.output.at(1).filepath(), u"bandcamp://track/43"_s);
+    QCOMPARE(plan.output.at(1).trackTotal(), u"3"_s);
+    QCOMPARE(plan.newIdentityCount, qsizetype{1});
 }
 
 void BandcampTrackWritePlannerTests::importCountsRepeatedNewTracksOnce()

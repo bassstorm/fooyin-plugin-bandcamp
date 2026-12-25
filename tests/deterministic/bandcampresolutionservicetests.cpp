@@ -43,6 +43,33 @@ const QByteArray SecondAlbumDocument
     = albumPage(R"({"type":"album","id":41,"title":"Second album","artist":"Second artist"})",
                 {streamEntry(R"("id":8,"title":"Second track","artist":"Second artist")")});
 
+// One playable child plus one child with no stream locator at all.
+const QByteArray IncompleteAlbum = albumPage(
+    R"({"type":"album","id":40,"title":"Parent album","artist":"Parent artist","release_date":"2020-01-01"})",
+    QList<QByteArray>{streamEntry(R"("id":7,"title":"Parent child","track_num":1)"),
+                      QByteArray{R"({"id":8,"title":"Unavailable"})"}});
+
+// Three declared children with two unplayable ones, so relaxed admission has members to discard.
+const QByteArray MostlyUnplayableAlbum
+    = albumPage(R"({"type":"album","id":40,"title":"Parent album","artist":"Parent artist"})",
+                QList<QByteArray>{streamEntry(R"("id":7,"title":"Only playable","track_num":1)"),
+                                  QByteArray{R"({"id":8,"title":"No stream"})"},
+                                  QByteArray{R"({"id":9,"title":"No stream either"})"}});
+
+// A dirty album title that only metadata refinement removes.
+const QByteArray PrefixedTitleAlbum
+    = albumPage(R"({"type":"album","id":40,"title":"Parent artist - Parent album","artist":"Parent artist"})",
+                QList<QByteArray>{streamEntry(R"("id":7,"title":"Song","track_num":1)")});
+
+// A dirty standalone track title that only metadata refinement removes.
+const QByteArray PrefixedTitleStandaloneTrack = tralbumPage(
+    R"({"current":{"type":"track","id":9,"title":"Solo artist - Solo title","artist":"Solo artist","album_id":null,"art_id":92},"trackinfo":[{"id":9,"title":"Solo artist - Solo title","artist":"Solo artist","file":{"mp3-128":"https://cdn.example.com/solo.mp3?sig=solo"}}]})");
+
+// An album whose every declared child is discarded, so relaxed admission cannot publish it either.
+const QByteArray AllChildrenDiscardedAlbum
+    = albumPage(R"({"type":"album","id":41,"title":"Discarded album","artist":"Parent artist"})",
+                QList<QByteArray>{QByteArray{R"({"id":8})"}, QByteArray{R"({"id":9})"}});
+
 QByteArray discographyPage(const QByteArray& items, const QByteArray& navigation = {})
 {
     QByteArray body = tralbumPage(R"({"url":"https://artist.bandcamp.com/music"})");
@@ -69,8 +96,8 @@ public:
     BandcampAttemptPolicy policy{DefaultAttemptTimeoutMs, DefaultAttemptsPerPage, 0};
 };
 
-ServiceRun resolve(BandcampResolutionService& service, const QList<BandcampPageUrl>& pages,
-                   OperationOptions options = {})
+template <typename Submit>
+ServiceRun runSubmission(BandcampResolutionService& service, Submit submit)
 {
     ServiceRun run;
     QEventLoop loop;
@@ -86,12 +113,31 @@ ServiceRun resolve(BandcampResolutionService& service, const QList<BandcampPageU
                          run.summary  = summary;
                          loop.quit();
                      });
-    const BandcampSubmission submitted = service.submit(pages, options);
+    const BandcampSubmission submitted = submit();
     if(std::holds_alternative<BandcampSubmissionRejected>(submitted)) {
         return run;
     }
     loop.exec();
     return run;
+}
+
+ServiceRun resolve(BandcampResolutionService& service, const QList<BandcampPageUrl>& pages,
+                   OperationOptions options             = {},
+                   BandcampAlbumAdmissionMode albumMode = BandcampAlbumAdmissionMode::Strict)
+{
+    return runSubmission(service, [&]() { return service.submitImport(pages, options, albumMode); });
+}
+
+ServiceRun resolveLookup(BandcampResolutionService& service, const QList<BandcampPageUrl>& pages,
+                         OperationOptions options = {})
+{
+    return runSubmission(service, [&]() { return service.submitStreamLookup(pages, options); });
+}
+
+const ResolutionError* failureOf(const BandcampResolutionOutcome& outcome)
+{
+    const auto* failed = std::get_if<ResolutionFailure>(&outcome);
+    return failed ? &failed->error : nullptr;
 }
 
 BandcampPageUrl page(const QString& url)
@@ -185,7 +231,7 @@ private slots:
         }
         QCOMPARE(completed.size(), 2);
         const auto album = std::find_if(completed.cbegin(), completed.cend(), [](const QString& line) {
-            return line.startsWith(u"album=40 release_resolve_completed "_s);
+            return line.startsWith(u"album=40 release_resolve_completed outcome=ok "_s);
         });
         QVERIFY(album != completed.cend());
         QVERIFY(album->contains(u"title=\"Parent album\""_s));
@@ -196,7 +242,7 @@ private slots:
         QVERIFY(album->contains(u"elapsedMs="_s));
 
         const auto track = std::find_if(completed.cbegin(), completed.cend(), [](const QString& line) {
-            return line.startsWith(u"track=9 release_resolve_completed "_s);
+            return line.startsWith(u"track=9 release_resolve_completed outcome=ok "_s);
         });
         QVERIFY(track != completed.cend());
         QVERIFY(track->contains(u"title=\"Solo title\""_s));
@@ -204,6 +250,77 @@ private slots:
         QVERIFY(track->contains(u"releaseDate=\"\""_s));
         QVERIFY(track->contains(u"url=https://artist.bandcamp.com/track/solo"_s));
         QVERIFY(track->contains(u"elapsedMs="_s));
+    }
+
+    void strictAlbumFailureLogsOneCauseWarningAndOneAlbumCloseout()
+    {
+        // The cause record names the offending child, the closeout names the scope, so one failed scope is one pair.
+        LogCapture logs{u"fy.bandcamp.resolve.info=true\nfy.bandcamp.resolve.warning=true"_s};
+        FakeNetworkManager network;
+        network.setResponder([](const QNetworkRequest&) { return FakeResponse{.body = IncompleteAlbum}; });
+        TestResolutionService service{&network};
+
+        const ServiceRun run = resolve(service, {page(AlbumUrl)});
+        QVERIFY(run.finished);
+        QCOMPARE(run.summary.failed, 1);
+
+        QStringList warnings;
+        QStringList closeouts;
+        for(const auto& log : capturedLogs()) {
+            if(log.category != u"fy.bandcamp.resolve"_s) {
+                continue;
+            }
+            if(log.type == QtWarningMsg) {
+                warnings.append(log.message);
+            }
+            else if(log.message.contains(u"release_resolve_completed"_s)) {
+                closeouts.append(log.message);
+            }
+        }
+        QCOMPARE(warnings.size(), 1);
+        QCOMPARE(closeouts.size(), 1);
+        // The cause keeps the child correlation and drops the URL, which the closeout owns.
+        QCOMPARE(warnings.first(),
+                 u"album=40 track=8 failed stage=admit code=required_field_missing field=track.streamUrl "
+                 u"reason=\"required field is missing\""_s);
+        // The closeout stays album-correlated and carries the scope URL and duration.
+        QVERIFY(closeouts.first().startsWith(u"album=40 release_resolve_completed outcome=failed "_s));
+        QVERIFY(closeouts.first().contains(u"code=required_field_missing "_s));
+        QVERIFY(closeouts.first().contains(u"url=https://artist.bandcamp.com/album/parent elapsedMs="_s));
+        QVERIFY(!closeouts.first().contains(u"track="_s));
+    }
+
+    void fetchFailureClosesTheScopeWithoutDuplicatingTheWarning()
+    {
+        // A page that never parses still closes its scope, while the fetch boundary keeps the only Warning.
+        LogCapture logs{u"fy.bandcamp.resolve.info=true\nfy.bandcamp.resolve.warning=true"_s};
+        FakeNetworkManager network;
+        network.setResponder([](const QNetworkRequest&) { return FakeResponse{.status = 404}; });
+        TestResolutionService service{&network};
+
+        const ServiceRun run = resolve(service, {page(AlbumUrl)});
+        QVERIFY(run.finished);
+        QCOMPARE(run.summary.failed, 1);
+
+        QStringList warnings;
+        QStringList closeouts;
+        for(const auto& log : capturedLogs()) {
+            if(log.category != u"fy.bandcamp.resolve"_s) {
+                continue;
+            }
+            if(log.type == QtWarningMsg) {
+                warnings.append(log.message);
+            }
+            else if(log.message.contains(u"release_resolve_completed"_s)) {
+                closeouts.append(log.message);
+            }
+        }
+        QCOMPARE(warnings.size(), 1);
+        QCOMPARE(closeouts.size(), 1);
+        // No entity ID is known yet, so the prefix leads with the URL and no `url=` field repeats it.
+        QVERIFY(closeouts.first().startsWith(u"url=https://artist.bandcamp.com/album/parent "_s));
+        QVERIFY(closeouts.first().contains(u"release_resolve_completed outcome=failed code=fetch_failed "_s));
+        QVERIFY(!closeouts.first().contains(u" url="_s));
     }
 
     void standaloneTrackAdmittedLogUsesExactFields()
@@ -619,7 +736,7 @@ private slots:
         service.policy.attemptTimeoutMs = 30;
         service.policy.maxAttempts      = 2;
         service.policy.cooldownMs       = 500;
-        const auto submission           = service.submit({page(AlbumUrl)}, options);
+        const auto submission           = service.submitImport({page(AlbumUrl)}, options);
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(submission));
         const BandcampOperationId id = std::get<BandcampOperationAccepted>(submission).id;
         // Lands after the first attempt's 30 ms timeout and before the 500 ms cooldown ends.
@@ -671,7 +788,7 @@ private slots:
                 loop.quit();
             });
 
-        const auto submission = service.submit({page(AlbumUrl), page(SecondAlbumUrl)}, OperationOptions{2});
+        const auto submission = service.submitImport({page(AlbumUrl), page(SecondAlbumUrl)}, OperationOptions{2});
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(submission));
         operationId = std::get<BandcampOperationAccepted>(submission).id;
         loop.exec();
@@ -695,6 +812,7 @@ private slots:
                                           {u"second"_s, page(SecondAlbumUrl)},
                                           {u"third"_s, page(u"https://artist.bandcamp.com/album/third"_s)}},
                                          OperationOptions{1},
+                                         BandcampResolutionPolicy{},
                                          capacity};
 
         QHash<QString, BandcampResolutionOutcome> outcomes;
@@ -757,14 +875,334 @@ private slots:
             }
         });
 
-        const auto first  = service.submit({page(AlbumUrl)});
-        const auto second = service.submit({page(AlbumUrl)});
+        const auto first  = service.submitImport({page(AlbumUrl)});
+        const auto second = service.submitImport({page(AlbumUrl)});
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(first));
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(second));
         loop.exec();
 
         QCOMPARE(finished, 2);
         QCOMPARE(network.requested.size(), 1);
+    }
+
+    void importModeSelectsAlbumAdmissionWhileLookupAlwaysRelaxes()
+    {
+        FakeNetworkManager network;
+        network.setResponder([](const QNetworkRequest&) { return FakeResponse{.body = IncompleteAlbum}; });
+        TestResolutionService service{&network};
+
+        const ServiceRun strict = resolve(service, {page(AlbumUrl)});
+        QVERIFY(strict.finished);
+        QCOMPARE(strict.summary.succeeded, 0);
+        QCOMPARE(strict.summary.failed, 1);
+        QCOMPARE(std::get<ResolutionFailure>(strict.results.front().outcome).error.code,
+                 ResolutionErrorCode::RequiredFieldMissing);
+
+        const ServiceRun relaxed = resolve(service, {page(AlbumUrl)}, {}, BandcampAlbumAdmissionMode::Relaxed);
+        QVERIFY(relaxed.finished);
+        QCOMPARE(relaxed.summary.succeeded, 1);
+        const auto& relaxedAlbum = std::get<BandcampAlbum>(
+            std::get<ResolutionSuccess<BandcampResolvedData>>(relaxed.results.front().outcome).value);
+        QCOMPARE(relaxedAlbum.tracks.size(), qsizetype{1});
+        QCOMPARE(relaxedAlbum.metadata.trackTotal, 2);
+
+        // Lookup never depends on the import mode, so the same page resolves the same relaxed subset.
+        const ServiceRun lookup = resolveLookup(service, {page(AlbumUrl)});
+        QVERIFY(lookup.finished);
+        QCOMPARE(lookup.summary.succeeded, 1);
+        const auto& lookupAlbum = std::get<BandcampAlbum>(
+            std::get<ResolutionSuccess<BandcampResolvedData>>(lookup.results.front().outcome).value);
+        QCOMPARE(lookupAlbum.tracks.size(), qsizetype{1});
+        QCOMPARE(lookupAlbum.tracks.first().id, relaxedAlbum.tracks.first().id);
+        QCOMPARE(lookupAlbum.metadata.trackTotal, 2);
+    }
+
+    void importRefinesMetadataWhileLookupLeavesItAdmitted()
+    {
+        FakeNetworkManager network;
+        network.setResponder([](const QNetworkRequest&) { return FakeResponse{.body = PrefixedTitleAlbum}; });
+        TestResolutionService service{&network};
+
+        const ServiceRun imported = resolve(service, {page(AlbumUrl)}, {}, BandcampAlbumAdmissionMode::Relaxed);
+        const ServiceRun lookedUp = resolveLookup(service, {page(AlbumUrl)});
+
+        const auto& refined = std::get<BandcampAlbum>(
+            std::get<ResolutionSuccess<BandcampResolvedData>>(imported.results.front().outcome).value);
+        const auto& admitted = std::get<BandcampAlbum>(
+            std::get<ResolutionSuccess<BandcampResolvedData>>(lookedUp.results.front().outcome).value);
+        QCOMPARE(refined.metadata.title, u"Parent album"_s);
+        QCOMPARE(admitted.metadata.title, u"Parent artist - Parent album"_s);
+        QCOMPARE(admitted.tracks.first().id, refined.tracks.first().id);
+        QCOMPARE(admitted.tracks.first().streamUrl, refined.tracks.first().streamUrl);
+    }
+
+    void importRefinesTrackPageMetadataWhileLookupLeavesItAdmitted()
+    {
+        FakeNetworkManager network;
+        network.setResponder([](const QNetworkRequest&) { return FakeResponse{.body = PrefixedTitleStandaloneTrack}; });
+        TestResolutionService service{&network};
+
+        const ServiceRun imported = resolve(service, {page(StandaloneUrl)}, {}, BandcampAlbumAdmissionMode::Relaxed);
+        const ServiceRun lookedUp = resolveLookup(service, {page(StandaloneUrl)});
+        QVERIFY(imported.finished);
+        QVERIFY(lookedUp.finished);
+
+        const auto& refined = std::get<BandcampResolvedTrack>(
+            std::get<ResolutionSuccess<BandcampResolvedData>>(imported.results.front().outcome).value);
+        const auto& admitted = std::get<BandcampResolvedTrack>(
+            std::get<ResolutionSuccess<BandcampResolvedData>>(lookedUp.results.front().outcome).value);
+        QCOMPARE(refined.track.title, u"Solo title"_s);
+        QCOMPARE(admitted.track.title, u"Solo artist - Solo title"_s);
+        // Refinement never changes admitted identity or transport, only the refined title.
+        QCOMPARE(admitted.track.id, refined.track.id);
+        QCOMPARE(admitted.track.streamUrl, refined.track.streamUrl);
+        QCOMPARE(admitted.track.sourceUrl, refined.track.sourceUrl);
+    }
+
+    void concurrentStrictImportAndRelaxedLookupShareOneParsedPage()
+    {
+        FakeNetworkManager network;
+        network.setResponder(
+            [](const QNetworkRequest&) { return FakeResponse{.body = IncompleteAlbum, .holdDelivery = true}; });
+        TestResolutionService service{&network};
+        QList<BandcampScopeResult> results;
+        QObject::connect(&service, &BandcampResolutionService::scopeResolved, &service,
+                         [&results](const auto& result) { results.append(result); });
+
+        const auto imported = service.submitImport({page(AlbumUrl)}, {}, BandcampAlbumAdmissionMode::Strict);
+        const auto lookedUp = service.submitStreamLookup({page(AlbumUrl)});
+        QVERIFY(std::holds_alternative<BandcampOperationAccepted>(imported));
+        QVERIFY(std::holds_alternative<BandcampOperationAccepted>(lookedUp));
+        QTRY_COMPARE(network.requested.size(), 1);
+        network.releaseHeldResponses();
+        QTRY_COMPARE(results.size(), 2);
+
+        // Each operation applies its own policy to the same parsed candidates.
+        int failures  = 0;
+        int successes = 0;
+        for(const auto& result : std::as_const(results)) {
+            if(std::holds_alternative<ResolutionFailure>(result.outcome)) {
+                ++failures;
+            }
+            else {
+                ++successes;
+                QCOMPARE(
+                    std::get<BandcampAlbum>(std::get<ResolutionSuccess<BandcampResolvedData>>(result.outcome).value)
+                        .tracks.size(),
+                    qsizetype{1});
+            }
+        }
+        QCOMPARE(failures, 1);
+        QCOMPARE(successes, 1);
+    }
+
+    void cancellingOneSharedPageOperationLeavesTheOtherDelivered()
+    {
+        LogCapture logs{u"fy.trace.bandcamp.resolve.debug=true"_s};
+        FakeNetworkManager network;
+        network.setResponder(
+            [](const QNetworkRequest&) { return FakeResponse{.body = IncompleteAlbum, .holdDelivery = true}; });
+        TestResolutionService service{&network};
+        QList<BandcampScopeResult> results;
+        QObject::connect(&service, &BandcampResolutionService::scopeResolved, &service,
+                         [&results](const auto& result) { results.append(result); });
+
+        const auto imported = service.submitImport({page(AlbumUrl)}, {}, BandcampAlbumAdmissionMode::Strict);
+        const auto lookedUp = service.submitStreamLookup({page(AlbumUrl)});
+        QVERIFY(std::holds_alternative<BandcampOperationAccepted>(imported));
+        QVERIFY(std::holds_alternative<BandcampOperationAccepted>(lookedUp));
+
+        // Wait until both operations have subscribed to the one shared load before cancelling either.
+        QTRY_VERIFY_WITH_TIMEOUT(std::any_of(capturedLogs().cbegin(), capturedLogs().cend(),
+                                             [](const CapturedLog& log) {
+                                                 return log.message.contains(u"page_load_joined"_s)
+                                                     && log.message.contains(u"/album/parent"_s);
+                                             }),
+                                 3000);
+        QCOMPARE(network.requested.size(), 1);
+
+        // Cancelling the strict import withdraws only its own subscription: the shared load must stay live
+        // for the relaxed lookup that is still waiting on the same parsed page.
+        service.cancel(std::get<BandcampOperationAccepted>(imported).id);
+        QCOMPARE(network.liveReplyCount(), 1);
+
+        network.releaseHeldResponses();
+        QTRY_COMPARE_WITH_TIMEOUT(results.size(), 2, 3000);
+
+        int cancelled = 0;
+        int admitted  = 0;
+        for(const auto& result : std::as_const(results)) {
+            if(std::holds_alternative<ResolutionCancelled>(result.outcome)) {
+                ++cancelled;
+            }
+            else {
+                QVERIFY(std::holds_alternative<ResolutionSuccess<BandcampResolvedData>>(result.outcome));
+                ++admitted;
+                const auto& album
+                    = std::get<BandcampAlbum>(std::get<ResolutionSuccess<BandcampResolvedData>>(result.outcome).value);
+                QCOMPARE(album.tracks.size(), qsizetype{1});
+            }
+        }
+        QCOMPARE(cancelled, 1);
+        QCOMPARE(admitted, 1);
+        // Neither operation triggered a second fetch of the shared page.
+        QCOMPARE(network.requested.size(), 1);
+    }
+
+    void relaxedDiscographyKeepsReleaseOutcomesIndependent()
+    {
+        const QByteArray listing = discographyPage(
+            R"(<li data-item-id="album-40"><a href="/album/parent"></a></li><li data-item-id="album-41"><a href="/album/discarded"></a></li>)");
+
+        FakeNetworkManager network;
+        network.setResponder([&](const QNetworkRequest& request) {
+            const QString path = request.url().path();
+            if(path == u"/music"_s) {
+                return FakeResponse{.body = listing};
+            }
+            if(path == u"/album/parent"_s) {
+                return FakeResponse{.body = IncompleteAlbum};
+            }
+            if(path == u"/album/discarded"_s) {
+                return FakeResponse{.body = AllChildrenDiscardedAlbum};
+            }
+            return FakeResponse{.status = 404};
+        });
+        TestResolutionService service{&network};
+
+        const ServiceRun run
+            = resolve(service, {page(u"https://artist.bandcamp.com/music"_s)}, {}, BandcampAlbumAdmissionMode::Relaxed);
+        QVERIFY(run.finished);
+        QCOMPARE(run.summary.requested, 2);
+        // One discovered release publishes a relaxed subset while the other fails on its own merits.
+        QCOMPARE(run.summary.succeeded, 1);
+        QCOMPARE(run.summary.failed, 1);
+
+        const BandcampScopeResult* published = nullptr;
+        const BandcampScopeResult* discarded = nullptr;
+        for(const auto& result : std::as_const(run.results)) {
+            if(result.page.url.endsWith(u"/album/parent"_s)) {
+                published = &result;
+            }
+            else if(result.page.url.endsWith(u"/album/discarded"_s)) {
+                discarded = &result;
+            }
+        }
+        QVERIFY(published);
+        QVERIFY(discarded);
+
+        QVERIFY(std::holds_alternative<ResolutionSuccess<BandcampResolvedData>>(published->outcome));
+        const auto& album
+            = std::get<BandcampAlbum>(std::get<ResolutionSuccess<BandcampResolvedData>>(published->outcome).value);
+        QCOMPARE(album.tracks.size(), qsizetype{1});
+        QCOMPARE(album.metadata.trackTotal, 2);
+
+        const auto* error = failureOf(discarded->outcome);
+        QVERIFY(error);
+        QCOMPARE(error->code, ResolutionErrorCode::NoResolvableTracks);
+        QCOMPARE(error->field, u"album.members"_s);
+    }
+
+    void relaxedLookupFailsExplicitlyForAlbumEdgeCases()
+    {
+        // Every declared child is discarded, so the release fails instead of publishing an empty album.
+        {
+            FakeNetworkManager network;
+            network.setResponder([](const QNetworkRequest&) {
+                return FakeResponse{.body = albumPage(R"json({"type":"album","id":40,"title":"Parent album"})json",
+                                                      QList<QByteArray>{QByteArray{R"json({"id":7})json"},
+                                                                        QByteArray{R"json({"id":8})json"}})};
+            });
+            TestResolutionService service{&network};
+            const ServiceRun run = resolveLookup(service, {page(AlbumUrl)});
+            QVERIFY(run.finished);
+            QCOMPARE(run.summary.succeeded, 0);
+            QCOMPARE(run.summary.failed, 1);
+            const auto* error = failureOf(run.results.front().outcome);
+            QVERIFY(error);
+            QCOMPARE(error->code, ResolutionErrorCode::NoResolvableTracks);
+            QCOMPARE(error->field, u"album.members"_s);
+        }
+
+        // Duplicate usable IDs are fatal in relaxed mode: admission cannot tell which member was meant.
+        {
+            FakeNetworkManager network;
+            network.setResponder([](const QNetworkRequest&) {
+                const QByteArray first  = streamEntry(R"json("id":7,"title":"Seven")json");
+                const QByteArray second = streamEntry(R"json("id":7,"title":"Again")json");
+                return FakeResponse{.body = albumPage(R"json({"type":"album","id":40,"title":"Parent album"})json",
+                                                      QList<QByteArray>{first, second})};
+            });
+            TestResolutionService service{&network};
+            const ServiceRun run = resolveLookup(service, {page(AlbumUrl)});
+            QVERIFY(run.finished);
+            QCOMPARE(run.summary.failed, 1);
+            const auto* error = failureOf(run.results.front().outcome);
+            QVERIFY(error);
+            QCOMPARE(error->code, ResolutionErrorCode::RelationshipUnresolved);
+            QCOMPARE(error->field, u"track.id"_s);
+        }
+
+        // A child without a required album-page title is omitted while its valid siblings are still admitted.
+        {
+            FakeNetworkManager network;
+            network.setResponder([](const QNetworkRequest&) {
+                const QByteArray untitled = QByteArray{R"json({"id":7})json"};
+                const QByteArray titled   = streamEntry(R"json("id":8,"title":"Eight")json");
+                return FakeResponse{.body = albumPage(R"json({"type":"album","id":40,"title":"Parent album"})json",
+                                                      QList<QByteArray>{untitled, titled})};
+            });
+            TestResolutionService service{&network};
+            const ServiceRun run = resolveLookup(service, {page(AlbumUrl)});
+            QVERIFY(run.finished);
+            QCOMPARE(run.summary.succeeded, 1);
+            const auto& lookedUpAlbum = std::get<BandcampAlbum>(
+                std::get<ResolutionSuccess<BandcampResolvedData>>(run.results.front().outcome).value);
+            QCOMPARE(lookedUpAlbum.tracks.size(), qsizetype{1});
+            QCOMPARE(lookedUpAlbum.tracks.first().id, qint64{8});
+            QCOMPARE(lookedUpAlbum.metadata.trackTotal, 2);
+        }
+    }
+
+    void relaxedDiscardLogsEachMemberAtDebugBesideAdmittedMembers()
+    {
+        // Discarded and admitted members share one category and level, so a Debug reader sees the whole chain.
+        LogCapture logs{u"fy.bandcamp.resolve.info=true\nfy.bandcamp.resolve.warning=true\n"
+                        u"fy.bandcamp.tracks.debug=true"_s};
+        FakeNetworkManager network;
+        network.setResponder([](const QNetworkRequest&) { return FakeResponse{.body = MostlyUnplayableAlbum}; });
+        TestResolutionService service{&network};
+
+        const ServiceRun run = resolve(service, {page(AlbumUrl)}, {}, BandcampAlbumAdmissionMode::Relaxed);
+        QVERIFY(run.finished);
+        QCOMPARE(run.summary.succeeded, 1);
+
+        QStringList memberEvents;
+        int resolveWarnings = 0;
+        QString completed;
+        for(const auto& log : capturedLogs()) {
+            if(log.message.contains(u" discarded "_s) || log.message.contains(u" admitted "_s)) {
+                memberEvents.append(log.message);
+                QCOMPARE(log.category, u"fy.bandcamp.tracks"_s);
+                QCOMPARE(log.type, QtDebugMsg);
+            }
+            else if(log.category == u"fy.bandcamp.resolve"_s && log.type == QtWarningMsg) {
+                ++resolveWarnings;
+            }
+            else if(log.message.contains(u"release_resolve_completed"_s)) {
+                completed = log.message;
+            }
+        }
+        // Discarded members read exactly like admitted ones, each naming its own failed field.
+        QCOMPARE(memberEvents.size(), 3);
+        QCOMPARE(memberEvents.at(0),
+                 u"album=40 track=8 discarded field=track.streamUrl reason=\"required field is missing\""_s);
+        QCOMPARE(memberEvents.at(1),
+                 u"album=40 track=9 discarded field=track.streamUrl reason=\"required field is missing\""_s);
+        QVERIFY(memberEvents.at(2).startsWith(u"album=40 track=7 admitted num=1 "_s));
+        // A relaxed success is the requested outcome, so no release-level Warning duplicates the Info record.
+        QCOMPARE(resolveWarnings, 0);
+        QVERIFY(completed.contains(u"tracks=1 declaredTracks=3 discardedTracks=2"_s));
     }
 
     void sharedAlbumAndTrackKeepAdmissionIndependent()
@@ -783,8 +1221,8 @@ private slots:
         QList<BandcampScopeResult> results;
         connect(&service, &BandcampResolutionService::scopeResolved, &service,
                 [&results](const auto& result) { results.append(result); });
-        const auto album = service.submit({page(AlbumUrl)});
-        const auto track = service.submit({page(TrackUrl)});
+        const auto album = service.submitImport({page(AlbumUrl)});
+        const auto track = service.submitImport({page(TrackUrl)});
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(album));
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(track));
         QTRY_COMPARE(network.requested.size(), 2);
@@ -802,7 +1240,7 @@ private slots:
                 QVERIFY(std::holds_alternative<ResolutionSuccess<BandcampResolvedData>>(result.outcome));
             }
         }
-        const auto again = service.submit({page(AlbumUrl)});
+        const auto again = service.submitImport({page(AlbumUrl)});
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(again));
         QTRY_COMPARE(network.requested.size(), 3);
         network.releaseHeldResponses();
@@ -828,7 +1266,7 @@ private slots:
         QList<BandcampScopeResult> results;
         connect(&service, &BandcampResolutionService::scopeResolved, &service,
                 [&results](const auto& result) { results.append(result); });
-        service.submit({page(TrackUrl), page(u"https://artist.bandcamp.com/track/other"_s)});
+        service.submitImport({page(TrackUrl), page(u"https://artist.bandcamp.com/track/other"_s)});
         QTRY_COMPARE(network.requested.size(), 3);
         QTRY_VERIFY(std::any_of(capturedLogs().cbegin(), capturedLogs().cend(), [](const CapturedLog& log) {
             return log.message.contains(u"page_load_joined"_s) && log.message.contains(u"/album/parent"_s);
@@ -848,7 +1286,7 @@ private slots:
                                        && log.message.contains(u" failed "_s);
                                }),
                  1);
-        service.submit({page(TrackUrl)});
+        service.submitImport({page(TrackUrl)});
         QTRY_COMPARE(network.requested.size(), 5);
         network.releaseHeldResponses();
         QTRY_COMPARE(results.size(), 3);
@@ -867,8 +1305,8 @@ private slots:
         QList<BandcampScopeResult> results;
         connect(&service, &BandcampResolutionService::scopeResolved, &service,
                 [&results](const auto& result) { results.append(result); });
-        service.submit({page(TrackUrl)});
-        service.submit({page(TrackUrl)});
+        service.submitImport({page(TrackUrl)});
+        service.submitImport({page(TrackUrl)});
         QTRY_COMPARE(network.requested.size(), 1);
         network.releaseHeldResponses();
         QTRY_COMPARE(results.size(), 2);
@@ -916,8 +1354,8 @@ private slots:
         QList<BandcampScopeResult> results;
         connect(&service, &BandcampResolutionService::scopeResolved, &service,
                 [&results](const auto& result) { results.append(result); });
-        const auto first = std::get<BandcampOperationAccepted>(service.submit({page(AlbumUrl)})).id;
-        const auto other = std::get<BandcampOperationAccepted>(service.submit({page(AlbumUrl)})).id;
+        const auto first = std::get<BandcampOperationAccepted>(service.submitImport({page(AlbumUrl)})).id;
+        const auto other = std::get<BandcampOperationAccepted>(service.submitImport({page(AlbumUrl)})).id;
         QTRY_COMPARE(network.requested.size(), 1);
         service.cancel(first);
         QCOMPARE(results.size(), 1);
@@ -926,7 +1364,7 @@ private slots:
         service.cancel(other);
         QCOMPARE(results.size(), 2);
         QCOMPARE(network.liveReplyCount(), 1);
-        const auto replacement = std::get<BandcampOperationAccepted>(service.submit({page(AlbumUrl)})).id;
+        const auto replacement = std::get<BandcampOperationAccepted>(service.submitImport({page(AlbumUrl)})).id;
         QTRY_COMPARE(network.requested.size(), 2);
         network.finishAbortedReplies();
         network.releaseHeldResponses();
@@ -972,12 +1410,12 @@ private slots:
             QList<BandcampScopeResult> results;
             connect(&service, &BandcampResolutionService::scopeResolved, &service,
                     [&results](const auto& result) { results.append(result); });
-            const auto first = std::get<BandcampOperationAccepted>(service.submit({page(AlbumUrl)})).id;
+            const auto first = std::get<BandcampOperationAccepted>(service.submitImport({page(AlbumUrl)})).id;
             QTRY_VERIFY_WITH_TIMEOUT(entered.available() > 0, 3000);
             service.cancel(first);
             QCOMPARE(results.size(), 1);
             QVERIFY(std::holds_alternative<ResolutionCancelled>(results.first().outcome));
-            const auto replacement = std::get<BandcampOperationAccepted>(service.submit({page(AlbumUrl)})).id;
+            const auto replacement = std::get<BandcampOperationAccepted>(service.submitImport({page(AlbumUrl)})).id;
             QTRY_COMPARE(network.requested.size(), 2);
             release.release();
             QVERIFY(QThreadPool::globalInstance()->waitForDone(3000));
@@ -1004,11 +1442,11 @@ private slots:
             results.append(result);
             if(!replacement && std::holds_alternative<ResolutionSuccess<BandcampResolvedData>>(result.outcome)) {
                 service.cancel(result.operationId == first ? second : first);
-                replacement = std::get<BandcampOperationAccepted>(service.submit({page(AlbumUrl)})).id;
+                replacement = std::get<BandcampOperationAccepted>(service.submitImport({page(AlbumUrl)})).id;
             }
         });
-        first  = std::get<BandcampOperationAccepted>(service.submit({page(AlbumUrl)})).id;
-        second = std::get<BandcampOperationAccepted>(service.submit({page(AlbumUrl)})).id;
+        first  = std::get<BandcampOperationAccepted>(service.submitImport({page(AlbumUrl)})).id;
+        second = std::get<BandcampOperationAccepted>(service.submitImport({page(AlbumUrl)})).id;
         QTRY_COMPARE(network.requested.size(), 1);
         network.releaseHeldResponses();
         QTRY_VERIFY(replacement != 0);
@@ -1031,8 +1469,8 @@ private slots:
             ++outcomes;
             service.reset();
         });
-        service->submit({page(AlbumUrl)});
-        service->submit({page(AlbumUrl)});
+        service->submitImport({page(AlbumUrl)});
+        service->submitImport({page(AlbumUrl)});
         QTRY_COMPARE(network.requested.size(), 1);
         network.releaseHeldResponses();
         QTRY_VERIFY(!service);
@@ -1066,7 +1504,7 @@ private slots:
         QList<BandcampScopeResult> results;
         connect(&service, &BandcampResolutionService::scopeResolved, &service,
                 [&results](const auto& result) { results.append(result); });
-        service.submit({page(AlbumUrl)});
+        service.submitImport({page(AlbumUrl)});
         QTRY_COMPARE(network.requested.size(), 1);
         QTest::qWait(150);
         QCOMPARE(network.requested.size(), 1);
@@ -1085,14 +1523,14 @@ private slots:
         });
         TestResolutionService service{&network};
         service.policy = {40, 2, 0};
-        service.submit({page(AlbumUrl)});
+        service.submitImport({page(AlbumUrl)});
         QTRY_COMPARE(network.requested.size(), 1);
         service.policy = {5000, 1, 0};
         QList<BandcampPageUrl> others;
         for(int i = 0; i < MaxParallelism; ++i) {
             others.append(page(QStringLiteral("https://artist.bandcamp.com/album/held-%1").arg(i)));
         }
-        service.submit(others, OperationOptions{MaxParallelism});
+        service.submitImport(others, OperationOptions{MaxParallelism});
         QTRY_COMPARE(network.requested.size(), MaxParallelism);
         QTest::qWait(150);
         QCOMPARE(network.requested.size(), MaxParallelism);
@@ -1109,14 +1547,14 @@ private slots:
         });
         TestResolutionService service{&network};
         service.policy = {100, 1, 0};
-        service.submit({page(AlbumUrl)});
+        service.submitImport({page(AlbumUrl)});
         QTRY_COMPARE(network.requested.size(), 1);
         service.policy = {20000, 1, 0};
         QList<BandcampPageUrl> others;
         for(int i = 0; i < MaxParallelism; ++i) {
             others.append(page(QStringLiteral("https://artist.bandcamp.com/album/held-%1").arg(i)));
         }
-        service.submit(others, OperationOptions{MaxParallelism});
+        service.submitImport(others, OperationOptions{MaxParallelism});
         QTRY_COMPARE(network.requested.size(), MaxParallelism);
         QTest::qWait(300);
         QCOMPARE(network.requested.size(), MaxParallelism);
@@ -1144,8 +1582,8 @@ private slots:
         QList<BandcampScopeResult> results;
         connect(&service, &BandcampResolutionService::scopeResolved, &service,
                 [&results](const auto& result) { results.append(result); });
-        service.submit(pages.mid(0, MaxParallelism), OperationOptions{MaxParallelism});
-        service.submit(pages.mid(MaxParallelism), OperationOptions{MaxParallelism});
+        service.submitImport(pages.mid(0, MaxParallelism), OperationOptions{MaxParallelism});
+        service.submitImport(pages.mid(MaxParallelism), OperationOptions{MaxParallelism});
         QTRY_COMPARE_WITH_TIMEOUT(network.requested.size(), MaxParallelism * 2 + 1, 5000);
         network.releaseHeldResponses();
         QTRY_COMPARE_WITH_TIMEOUT(results.size(), MaxParallelism * 2, 5000);
@@ -1182,8 +1620,8 @@ private slots:
         QList<BandcampScopeResult> results;
         connect(&service, &BandcampResolutionService::scopeResolved, &service,
                 [&results](const auto& result) { results.append(result); });
-        service.submit(pages.mid(0, MaxParallelism), OperationOptions{MaxParallelism});
-        service.submit({pages.last()});
+        service.submitImport(pages.mid(0, MaxParallelism), OperationOptions{MaxParallelism});
+        service.submitImport({pages.last()});
         QTRY_COMPARE(network.requested.size(), MaxParallelism);
         QTest::qWait(100);
         QCOMPARE(network.requested.size(), MaxParallelism);
@@ -1244,7 +1682,7 @@ private slots:
         QList<BandcampScopeResult> results;
         connect(&service, &BandcampResolutionService::scopeResolved, &service,
                 [&results](const auto& result) { results.append(result); });
-        service.submit({page(TrackUrl)});
+        service.submitImport({page(TrackUrl)});
         QTRY_COMPARE(network.requested.size(), 1);
         policy.attemptTimeoutMs = 300;
         network.releaseHeldResponses();
@@ -1260,7 +1698,7 @@ private slots:
         for(int i = 0; i < MaxParallelism; ++i) {
             others.append(page(QStringLiteral("https://artist.bandcamp.com/album/held-%1").arg(i)));
         }
-        service.submit(others, OperationOptions{MaxParallelism});
+        service.submitImport(others, OperationOptions{MaxParallelism});
         QTRY_COMPARE(network.requested.size(), MaxParallelism + 1);
         QTest::qWait(100);
         QCOMPARE(network.requested.size(), MaxParallelism + 1);
@@ -1303,7 +1741,7 @@ private slots:
         QList<BandcampScopeResult> results;
         connect(&service, &BandcampResolutionService::scopeResolved, &service,
                 [&results](const auto& result) { results.append(result); });
-        service.submit({page(AlbumUrl)});
+        service.submitImport({page(AlbumUrl)});
         QTRY_VERIFY_WITH_TIMEOUT(entered.available() > 0, 3000);
         QTRY_COMPARE_WITH_TIMEOUT(results.size(), 1, 3000);
         const auto failure = std::get<ResolutionFailure>(results.first().outcome).error;
@@ -1342,7 +1780,7 @@ private slots:
         auto service = std::make_unique<BandcampResolutionService>(&network, nullptr, std::move(dependencies));
         int outcomes = 0;
         connect(service.get(), &BandcampResolutionService::scopeResolved, &network, [&]() { ++outcomes; });
-        service->submit({page(AlbumUrl)});
+        service->submitImport({page(AlbumUrl)});
         QTRY_VERIFY_WITH_TIMEOUT(entered.available() > 0, 3000);
         entered.acquire();
         QElapsedTimer elapsed;
@@ -1369,8 +1807,8 @@ private slots:
         for(int i = 0; i < MaxParallelism - 1; ++i) {
             first.append(page(QStringLiteral("https://artist.bandcamp.com/album/held-%1").arg(i)));
         }
-        service.submit(first, OperationOptions{MaxParallelism});
-        service.submit({page(SecondAlbumUrl)});
+        service.submitImport(first, OperationOptions{MaxParallelism});
+        service.submitImport({page(SecondAlbumUrl)});
         QTRY_COMPARE_WITH_TIMEOUT(network.requested.size(), MaxParallelism + 1, 1500);
         QTest::qWait(2100);
         QCOMPARE(network.requested.size(), MaxParallelism + 1);
@@ -1393,10 +1831,10 @@ private slots:
         QList<BandcampScopeResult> results;
         connect(&service, &BandcampResolutionService::scopeResolved, &service,
                 [&results](const auto& result) { results.append(result); });
-        service.submit({page(AlbumUrl)});
+        service.submitImport({page(AlbumUrl)});
         QTRY_COMPARE(network.requested.size(), 1);
         service.policy.maxAttempts = 1;
-        service.submit({page(AlbumUrl)});
+        service.submitImport({page(AlbumUrl)});
         QTest::qWait(50);
         QCOMPARE(network.requested.size(), 1);
         network.releaseHeldResponses();
@@ -1421,10 +1859,10 @@ private slots:
         QList<BandcampScopeResult> results;
         connect(&service, &BandcampResolutionService::scopeResolved, &service,
                 [&results](const auto& result) { results.append(result); });
-        service.submit({page(AlbumUrl)});
+        service.submitImport({page(AlbumUrl)});
         QTRY_COMPARE(calls, 1);
         service.policy.maxAttempts = 2;
-        service.submit({page(AlbumUrl)});
+        service.submitImport({page(AlbumUrl)});
         QTest::qWait(50);
         network.releaseHeldResponses();
         QTRY_COMPARE(results.size(), 2);
@@ -1432,7 +1870,7 @@ private slots:
         for(const auto& result : std::as_const(results)) {
             QVERIFY(std::holds_alternative<ResolutionFailure>(result.outcome));
         }
-        service.submit({page(AlbumUrl)});
+        service.submitImport({page(AlbumUrl)});
         QTRY_COMPARE(results.size(), 3);
         QCOMPARE(calls, 3);
         QVERIFY(std::holds_alternative<ResolutionSuccess<BandcampResolvedData>>(results.last().outcome));
@@ -1568,7 +2006,7 @@ private slots:
                              loop.quit();
                          });
 
-        const BandcampSubmission submission = service->submit({page(AlbumUrl)});
+        const BandcampSubmission submission = service->submitImport({page(AlbumUrl)});
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(submission));
         loop.exec();
 
@@ -1611,7 +2049,7 @@ private slots:
                              loop.quit();
                          });
 
-        const BandcampSubmission submission = service->submit({page(u"https://artist.bandcamp.com/music"_s)});
+        const BandcampSubmission submission = service->submitImport({page(u"https://artist.bandcamp.com/music"_s)});
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(submission));
         loop.exec();
 
@@ -1663,7 +2101,7 @@ private slots:
                              });
                          });
 
-        const BandcampSubmission submission = service->submit({page(AlbumUrl)}, OperationOptions{1});
+        const BandcampSubmission submission = service->submitImport({page(AlbumUrl)}, OperationOptions{1});
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(submission));
         operationId = std::get<BandcampOperationAccepted>(submission).id;
         loop.exec();
@@ -1708,7 +2146,7 @@ private slots:
                              run.summary  = summary;
                              loop.quit();
                          });
-        const auto submission = service.submit(pages, OperationOptions{8});
+        const auto submission = service.submitImport(pages, OperationOptions{8});
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(submission));
         const BandcampOperationId operationId = std::get<BandcampOperationAccepted>(submission).id;
         QPointer<BandcampReleaseResolver> resolverGuard{service.findChild<BandcampReleaseResolver*>()};
@@ -1723,7 +2161,7 @@ private slots:
         QCOMPARE(network.requested.size(), 8);
         QVERIFY(network.liveReplyCount() > 0);
 
-        const auto waiting = service.submit({page(SecondAlbumUrl)}, OperationOptions{1});
+        const auto waiting = service.submitImport({page(SecondAlbumUrl)}, OperationOptions{1});
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(waiting));
         const BandcampOperationId waitingId = std::get<BandcampOperationAccepted>(waiting).id;
         bool waitingFinished                = false;
@@ -1912,7 +2350,7 @@ private slots:
                              finished = true;
                              loop.quit();
                          });
-        const BandcampSubmission submission = service.submit({page(u"https://artist.bandcamp.com/music"_s)});
+        const BandcampSubmission submission = service.submitImport({page(u"https://artist.bandcamp.com/music"_s)});
         if(!std::holds_alternative<BandcampOperationAccepted>(submission)) {
             QFAIL("large discography submission was rejected");
         }
@@ -1961,7 +2399,7 @@ private slots:
                          [&summary](const auto& value) { summary = value; });
 
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(
-            service.submit({page(u"https://artist.bandcamp.com/music"_s)})));
+            service.submitImport({page(u"https://artist.bandcamp.com/music"_s)})));
         QTRY_COMPARE_WITH_TIMEOUT(network.requested.size(), 2, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(std::any_of(progress.cbegin(), progress.cend(),
                                              [](const auto& value) {
@@ -2090,7 +2528,7 @@ private slots:
                              summary  = value;
                              loop.quit();
                          });
-        const auto submission = service.submit({page(u"https://artist.bandcamp.com/music"_s)});
+        const auto submission = service.submitImport({page(u"https://artist.bandcamp.com/music"_s)});
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(submission));
         const BandcampOperationId id = std::get<BandcampOperationAccepted>(submission).id;
         QTimer::singleShot(10, &service, [&service, id]() { service.cancel(id); });
@@ -2163,7 +2601,7 @@ private slots:
                          });
 
         const auto submission
-            = service.submit({page(AlbumUrl), page(AlbumUrl), page(SecondAlbumUrl)}, OperationOptions{2});
+            = service.submitImport({page(AlbumUrl), page(AlbumUrl), page(SecondAlbumUrl)}, OperationOptions{2});
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(submission));
         id = std::get<BandcampOperationAccepted>(submission).id;
         loop.exec();
@@ -2234,7 +2672,7 @@ private slots:
                              }
                          });
 
-        const auto submission = service.submit(pages, OperationOptions{1});
+        const auto submission = service.submitImport(pages, OperationOptions{1});
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(submission));
         id = std::get<BandcampOperationAccepted>(submission).id;
         loop.exec();
@@ -2284,7 +2722,7 @@ private slots:
                              }
                          });
 
-        const auto submission = service->submit({page(AlbumUrl)});
+        const auto submission = service->submitImport({page(AlbumUrl)});
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(submission));
         id = std::get<BandcampOperationAccepted>(submission).id;
         loop.exec();
@@ -2327,7 +2765,7 @@ private slots:
                              }
                          });
 
-        const auto submission = service.submit({page(u"https://artist.bandcamp.com/music"_s)});
+        const auto submission = service.submitImport({page(u"https://artist.bandcamp.com/music"_s)});
         QVERIFY(std::holds_alternative<BandcampOperationAccepted>(submission));
         id = std::get<BandcampOperationAccepted>(submission).id;
         loop.exec();

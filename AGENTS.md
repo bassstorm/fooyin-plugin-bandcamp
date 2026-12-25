@@ -103,7 +103,7 @@ The host import pipeline decouples stream-probing concurrency from strictly orde
 
 ### Scope & Atomicity
 
-- **Whole album:** Atomic. Requires valid album metadata and every declared child to be admitted with a valid stream. One unresolved child fails the album; never publish a partial track subset as an album result.
+- **Whole album:** Atomic by default. Requires valid album metadata and every declared child to be admitted with a valid stream. One unresolved child fails the album; never publish a partial track subset as an album result unless the user explicitly opted into incomplete album import for that submission. A partial album import keeps the declared member total, discards only children that fail required validation, and disables sibling-wide refinement.
 - **Single album track:** Requires valid parent album metadata and the selected child matched by stable track ID. Unrelated broken siblings do not fail a single-track selection, and `trackTotal` still reflects the full declared album count.
 - **Collection / multi-URL:** Each requested item resolves to its own outcome; one failed item does not abort unrelated items.
 
@@ -122,9 +122,9 @@ The host import pipeline decouples stream-probing concurrency from strictly orde
 ### Logging & Redaction
 
 - **Diagnostic sufficiency & signal over noise:** Logs (`fy.bandcamp.<area>` and `fy.trace.bandcamp.<area>` in [bandcamplogging.h](src/bandcamplogging.h)) reconstruct why an operation reached its outcome and why admitted metadata has its values (anomalies, conflicts, effective mutations, resilience actions, terminal failures). Direct primary-source mappings, implicit album-to-track inheritance, and no-ops are silent.
-- **Severity by signal role:** `Warning` for degraded execution (retries, clamps) and terminal failures; `Info` for coarse lifecycle milestones and batch summaries; `Debug` for admitted entity summaries and metadata deltas; `Trace` for raw source snapshots, wire-level fetch metrics, and per-item enumerations. Keep disabled `Trace` instrumentation near-zero cost.
-- **Network I/O lifecycle parity:** Network-facing operations emit paired `<op>_started` and `<op>_completed` events at `Trace` with `elapsedMs` upon completion to expose in-flight stalls. Corresponding scope or batch aggregations emit `<scope>_<phase>_completed` milestones at `Info`/`Debug` with total elapsed duration.
-- **Entity correlation without repetition:** Correlate records by stable domain entity ID (`album`, `track`), falling back to the full canonical URL only before an entity ID is established. Never invent synthetic job/request counters or repeat the URL once an entity ID is known.
+- **Severity by signal role:** `Warning` for degraded execution (retries, clamps) and terminal failures; `Info` for coarse lifecycle milestones and batch summaries; `Debug` for per-item entity outcomes and metadata deltas; `Trace` for raw source snapshots, wire-level fetch metrics, and per-item enumerations. Keep disabled `Trace` instrumentation near-zero cost.
+- **Network I/O lifecycle parity:** Network-facing operations emit paired `<op>_started` and `<op>_completed` events at `Trace` with `elapsedMs` upon completion to expose in-flight stalls. Corresponding scope or batch aggregations emit exactly one `<scope>_<phase>_completed` milestone per scope at `Info`/`Debug` with total elapsed duration.
+- **Entity correlation without repetition:** Correlate records by stable domain entity ID (`album`, `track`), falling back to the full canonical URL only before an entity ID is established. Never invent synthetic job/request counters. The exception is a scope-closing milestone, which keeps the URL beside the ID because the URL is what the user submitted.
 - **Single-record failures and retries:** Log each retry and terminal failure once at `Warning` at its deciding boundary; upstream propagation and user cancellation are silent.
 - **Lightweight URL cleanup:** Log full canonical URLs (preserving custom domains) with query, fragment, and userinfo stripped at `QUrl` formatting boundaries. Never regex-scan free text or raw JSON; signed stream locators may appear only inside raw `Trace` source snapshots.
 

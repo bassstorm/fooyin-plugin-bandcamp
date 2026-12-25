@@ -480,10 +480,10 @@ void PrefetchControllerTests::unusableResultCooldownDoesNotBlockForeground()
     QCOMPARE(library.writes.front().front().extraProperties().value(BandcampSourceUrlProperty), AlbumUrl);
     QVERIFY(handoff->find(905, nowMs, 60'000));
 
-    const QString expectedReason
-        = triggerState == 0 ? QStringLiteral("The resolved release omitted the announced track.")
-        : triggerState == 1 ? QStringLiteral("The resolved locator has no usable future expiry.")
-                            : QStringLiteral("The resolved locator is still inside the refresh window.");
+    const QString expectedReason = triggerState == 0 ? TrackNotAdmittedReason
+                                 : triggerState == 1
+                                     ? QStringLiteral("The resolved locator has no usable future expiry.")
+                                     : QStringLiteral("The resolved locator is still inside the refresh window.");
     QTRY_COMPARE(capturedMessageCount(expectedReason), qsizetype{1});
     QCOMPARE(capturedMessageCount(u"prefetch_failed"_s), qsizetype{1});
     QCOMPARE(capturedMessageCount(u"prefetch_completed"_s), qsizetype{0});

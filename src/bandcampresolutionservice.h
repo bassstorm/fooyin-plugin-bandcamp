@@ -77,7 +77,11 @@ public:
                                        BandcampResolutionServiceDependencies dependencies = {});
     ~BandcampResolutionService() override;
 
-    BandcampSubmission submit(const QList<BandcampPageUrl>& pages, OperationOptions options = {});
+    // Import admission honours the caller's album mode and refines admitted metadata.
+    BandcampSubmission submitImport(const QList<BandcampPageUrl>& pages, OperationOptions options = {},
+                                    BandcampAlbumAdmissionMode albumMode = BandcampAlbumAdmissionMode::Strict);
+    // Stream lookup always relaxes album admission and never refines metadata.
+    BandcampSubmission submitStreamLookup(const QList<BandcampPageUrl>& pages, OperationOptions options = {});
     void cancel(BandcampOperationId id);
 
 signals:
