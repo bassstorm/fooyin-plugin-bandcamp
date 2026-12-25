@@ -549,8 +549,7 @@ void BandcampLibraryGateway::start(const CommitRequest& request)
         qCDebug(BANDCAMP_TRACKS).noquote() << formatTraceEvent(
             request.correlation, QStringLiteral("track_commit_completed"),
             {DiagnosticField::number(QStringLiteral("occurrences"), static_cast<qint64>(result.tracks.size())),
-             DiagnosticField::number(QStringLiteral("updated_residents"), 0),
-             DiagnosticField::number(QStringLiteral("new_idless"), static_cast<qint64>(result.newIdentityCount))});
+             DiagnosticField::number(QStringLiteral("updated_residents"), 0)});
         finishActive(std::move(result));
         return;
     }
@@ -703,8 +702,7 @@ void BandcampLibraryGateway::onWriteFinished(quint64 token)
     qCDebug(BANDCAMP_TRACKS).noquote() << formatTraceEvent(
         m_active->request.correlation, QStringLiteral("track_commit_completed"),
         {DiagnosticField::number(QStringLiteral("occurrences"), static_cast<qint64>(success.tracks.size())),
-         DiagnosticField::number(QStringLiteral("updated_residents"), expected),
-         DiagnosticField::number(QStringLiteral("new_idless"), static_cast<qint64>(success.newIdentityCount))});
+         DiagnosticField::number(QStringLiteral("updated_residents"), expected)});
     finishActive(std::move(success));
 }
 

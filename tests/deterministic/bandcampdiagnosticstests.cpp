@@ -139,16 +139,16 @@ void DiagnosticsTests::resolutionFailureIsSingleWarningWithKnownAlbum()
     error.albumId = 11;
     error.trackId = 12;
     error.field   = u"track.streamUrl"_s;
-    error.value   = u"null"_s;
     error.reason  = u"stream missing"_s;
     logResolutionFailure(CorrelationContext{.resourceUrl = QUrl(u"https://a.bandcamp.com/album/x?sig=SECRET"_s)}, error,
                          0);
 
     QCOMPARE(capturedLogs().size(), 1);
     QCOMPARE(capturedLogs().first().category, u"fy.bandcamp.resolve"_s);
+    // The cause record correlates by ID alone; the canonical URL belongs to the scope closeout.
     QCOMPARE(capturedLogs().first().message,
-             u"album=11 track=12 failed stage=admit code=required_field_missing field=track.streamUrl value=null "
-             u"reason=\"stream missing\" url=https://a.bandcamp.com/album/x"_s);
+             u"album=11 track=12 failed stage=admit code=required_field_missing field=track.streamUrl "
+             u"reason=\"stream missing\""_s);
 }
 
 void DiagnosticsTests::capsFieldCountAndRecordLength()

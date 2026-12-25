@@ -295,10 +295,13 @@ void BandcampPlugin::showAddUrlDialog()
     dialog->open();
 }
 
-void BandcampPlugin::onUrlsSubmitted(const QList<BandcampPageUrl>& urls, bool forceNewPlaylist)
+void BandcampPlugin::onUrlsSubmitted(const QList<BandcampPageUrl>& urls, bool forceNewPlaylist,
+                                     BandcampAlbumAdmissionMode albumMode)
 {
-    qCInfo(BANDCAMP_UI).noquote() << formatTraceEvent(CorrelationContext{}, QStringLiteral("import_started"),
-                                                      {DiagnosticField::number(QStringLiteral("urls"), urls.size())});
+    qCInfo(BANDCAMP_UI).noquote() << formatTraceEvent(
+        CorrelationContext{}, QStringLiteral("import_started"),
+        {DiagnosticField::number(QStringLiteral("urls"), urls.size()),
+         DiagnosticField::text(QStringLiteral("albumAdmission"), albumAdmissionModeName(albumMode))});
     if(!m_service) {
         qCWarning(BANDCAMP_UI) << "Bandcamp service is not available; URLs were not resolved";
         return;
@@ -312,12 +315,12 @@ void BandcampPlugin::onUrlsSubmitted(const QList<BandcampPageUrl>& urls, bool fo
          DiagnosticField::number(QStringLiteral("timeoutMs"), settings.attemptTimeoutMs),
          DiagnosticField::number(QStringLiteral("maxAttempts"), settings.maxAttempts),
          DiagnosticField::number(QStringLiteral("cooldownMs"), settings.attemptCooldownMs),
-         DiagnosticField::number(QStringLiteral("discographyOrder"), static_cast<qint64>(settings.discographyOrder)),
+         DiagnosticField::text(QStringLiteral("discographyOrder"), discographyOrderName(settings.discographyOrder)),
          DiagnosticField::number(QStringLiteral("refreshWindowMin"), settings.prePlaybackRefreshWindowMinutes)});
 
     const Fooyin::UId selectedPlaylistId
         = m_playlistSelection ? m_playlistSelection->currentPlaylistId() : Fooyin::UId{};
-    const auto submission = m_service->submit(urls, makeOperationOptions(settings));
+    const auto submission = m_service->submitImport(urls, makeOperationOptions(settings), albumMode);
     if(const auto* rejected = std::get_if<BandcampSubmissionRejected>(&submission)) {
         qCWarning(BANDCAMP_UI).noquote() << "Bandcamp request was rejected:" << rejected->error.reason;
         auto* dialog = new BandcampProgressDialog(BandcampDialogMode::Import, Utils::getMainWindow());

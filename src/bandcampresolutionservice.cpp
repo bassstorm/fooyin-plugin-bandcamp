@@ -27,7 +27,7 @@ public:
 
     BandcampOperation(QNetworkAccessManager* network, BandcampPageLoads* pageLoads,
                       std::shared_ptr<BandcampWorkflowSlots> workflowSlots, BandcampOperationId id,
-                      const QList<BandcampPageUrl>& pages, OperationOptions options,
+                      const QList<BandcampPageUrl>& pages, OperationOptions options, BandcampResolutionPolicy policy,
                       BandcampListingParser listingParser, ResultHandler resultHandler, ProgressHandler progressHandler,
                       FinishedHandler finishedHandler, QuietHandler quietHandler, QObject* parent)
         : QObject{parent}
@@ -36,6 +36,7 @@ public:
         , m_workflowSlots{std::move(workflowSlots)}
         , m_id{id}
         , m_options{options}
+        , m_policy{policy}
         , m_listingParser{std::move(listingParser)}
         , m_orchestrator{pages, m_options.discographyOrder}
         , m_resultHandler{std::move(resultHandler)}
@@ -230,8 +231,8 @@ private:
         if(m_resolver) {
             return;
         }
-        m_resolver
-            = new BandcampReleaseResolver{m_pageLoads, m_orchestrator.requests(), m_options, m_workflowSlots, this};
+        m_resolver = new BandcampReleaseResolver{m_pageLoads, m_orchestrator.requests(), m_options,
+                                                 m_policy,    m_workflowSlots,           this};
         QObject::connect(m_resolver, &BandcampReleaseResolver::keyedOutcomeReady, this,
                          [this](const QString& key, const BandcampResolutionOutcome& outcome) {
                              const QString keyCopy                       = key;
@@ -346,6 +347,7 @@ private:
     std::shared_ptr<BandcampWorkflowSlots> m_workflowSlots;
     BandcampOperationId m_id{0};
     OperationOptions m_options;
+    BandcampResolutionPolicy m_policy;
     BandcampListingParser m_listingParser;
     BandcampOrchestrator m_orchestrator;
     BandcampReleaseResolver* m_resolver{nullptr};
@@ -407,7 +409,8 @@ struct BandcampResolutionService::Impl
                                           dependencies.attemptPolicy, owner};
     }
 
-    BandcampSubmission submit(const QList<BandcampPageUrl>& pages, OperationOptions options)
+    BandcampSubmission submit(const QList<BandcampPageUrl>& pages, OperationOptions options,
+                              BandcampResolutionPolicy policy)
     {
         if(pages.isEmpty()) {
             return BandcampSubmissionRejected{submissionError(ResolutionErrorCode::UnsupportedRequest, {},
@@ -433,6 +436,7 @@ struct BandcampResolutionService::Impl
                                                 id,
                                                 pages,
                                                 clampOperationOptions(options),
+                                                policy,
                                                 dependencies.parseDiscographyPage,
                                                 [guard](const BandcampScopeResult& result) {
                                                     if(guard) {
@@ -490,9 +494,20 @@ BandcampResolutionService::BandcampResolutionService(QNetworkAccessManager* netw
 
 BandcampResolutionService::~BandcampResolutionService() = default;
 
-BandcampSubmission BandcampResolutionService::submit(const QList<BandcampPageUrl>& pages, OperationOptions options)
+BandcampSubmission BandcampResolutionService::submitImport(const QList<BandcampPageUrl>& pages,
+                                                           OperationOptions options,
+                                                           BandcampAlbumAdmissionMode albumMode)
 {
-    return m_impl->submit(pages, options);
+    return m_impl->submit(pages, options,
+                          BandcampResolutionPolicy{.albumAdmission = albumMode, .refineMetadata = true});
+}
+
+BandcampSubmission BandcampResolutionService::submitStreamLookup(const QList<BandcampPageUrl>& pages,
+                                                                 OperationOptions options)
+{
+    return m_impl->submit(
+        pages, options,
+        BandcampResolutionPolicy{.albumAdmission = BandcampAlbumAdmissionMode::Relaxed, .refineMetadata = false});
 }
 
 void BandcampResolutionService::cancel(BandcampOperationId id)

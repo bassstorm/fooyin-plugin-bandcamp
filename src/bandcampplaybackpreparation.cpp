@@ -116,7 +116,7 @@ void BandcampPlaybackPreparation::start(qint64 nowMs)
         return;
     }
 
-    const BandcampSubmission submission = m_service->submit({transport.source}, m_options);
+    const BandcampSubmission submission = m_service->submitStreamLookup({transport.source}, m_options);
     if(const auto* accepted = std::get_if<BandcampOperationAccepted>(&submission)) {
         m_operationId = accepted->id;
     }
@@ -147,8 +147,8 @@ void BandcampPlaybackPreparation::acceptScope(const BandcampScopeResult& result)
 
     const qint64 nowMs                                 = QDateTime::currentMSecsSinceEpoch();
     const BandcampProjectedReleaseTransports projected = projectReleaseTransports(success->value, nowMs);
-    if(!projected.listedTrackIds.contains(m_trackId)) {
-        fail(QStringLiteral("The release no longer lists the selected track."));
+    if(!projected.admittedTrackIds.contains(m_trackId)) {
+        fail(TrackNotAdmittedReason);
         return;
     }
     const auto* selected = projected.find(m_trackId);

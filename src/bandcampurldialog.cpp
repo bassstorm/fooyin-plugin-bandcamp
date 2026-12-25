@@ -53,7 +53,10 @@ BandcampUrlDialog::BandcampUrlDialog(QWidget* parent)
     m_input->setPlaceholderText(u"https://artist.bandcamp.com/album/name\n"
                                 "https://artist.bandcamp.com/track/name\n"
                                 "https://artist.bandcamp.com/music"_s);
-    m_forceNewPlaylist = new QCheckBox(tr("Create as a new playlist"), this);
+    m_forceNewPlaylist      = new QCheckBox(tr("Create as a new playlist"), this);
+    m_allowIncompleteAlbums = new QCheckBox(tr("Allow incomplete albums"), this);
+    m_allowIncompleteAlbums->setToolTip(
+        tr("Skips tracks that can't be imported, so the rest of the album still gets imported."));
 
     m_status = new QLabel(this);
     m_status->setTextFormat(Qt::PlainText);
@@ -65,6 +68,7 @@ BandcampUrlDialog::BandcampUrlDialog(QWidget* parent)
     layout->addWidget(hint);
     layout->addWidget(m_input);
     layout->addWidget(m_forceNewPlaylist);
+    layout->addWidget(m_allowIncompleteAlbums);
     layout->addWidget(m_status);
     layout->addWidget(m_buttons);
 
@@ -134,7 +138,9 @@ void BandcampUrlDialog::submit()
         return;
     }
 
-    emit urlsSubmitted(urls, m_forceNewPlaylist->isChecked());
+    emit urlsSubmitted(urls, m_forceNewPlaylist->isChecked(),
+                       m_allowIncompleteAlbums->isChecked() ? BandcampAlbumAdmissionMode::Relaxed
+                                                            : BandcampAlbumAdmissionMode::Strict);
     accept();
 }
 } // namespace Fooyin::Bandcamp

@@ -147,7 +147,7 @@ void BandcampPrefetchController::fireDebounce()
     }
 
     const AnnouncedCandidate candidate = *m_candidate;
-    const auto submission              = m_service->submit({candidate.transport->source}, options);
+    const auto submission              = m_service->submitStreamLookup({candidate.transport->source}, options);
     if(const auto* accepted = std::get_if<BandcampOperationAccepted>(&submission)) {
         m_operationId              = accepted->id;
         m_operationRefreshWindowMs = options.prePlaybackRefreshWindowMs;
@@ -179,8 +179,8 @@ void BandcampPrefetchController::acceptScope(const BandcampScopeResult& result)
     const BandcampProjectedReleaseTransports projected = projectReleaseTransports(success->value, nowMs);
     const auto* selected                               = projected.find(candidate.trackId);
     QString triggerFailure;
-    if(!projected.listedTrackIds.contains(candidate.trackId)) {
-        triggerFailure = QStringLiteral("The resolved release omitted the announced track.");
+    if(!projected.admittedTrackIds.contains(candidate.trackId)) {
+        triggerFailure = TrackNotAdmittedReason;
     }
     else if(!selected) {
         triggerFailure = QStringLiteral("The resolved locator has no usable future expiry.");

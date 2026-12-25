@@ -320,6 +320,30 @@ BandcampScopeResult successfulTrackScope(BandcampOperationId operationId, bool a
                 BandcampResolvedData{importTrack(73, u"Standalone title"_s, sourceUrl, std::move(album))}}};
 }
 
+// A relaxed album import result: the declared total exceeds the admitted subset.
+BandcampScopeResult incompleteAlbumScope(BandcampOperationId operationId, qsizetype ordinal = 0)
+{
+    BandcampAlbum album;
+    album.metadata            = importAlbumMetadata();
+    album.metadata.trackTotal = 5;
+    album.tracks.append(importTrack(71, u"First track"_s, AlbumSource).track);
+    album.tracks.append(importTrack(72, u"Second track"_s, AlbumSource).track);
+    return {operationId,
+            ordinal,
+            {BandcampPageKind::Album, AlbumSource, {}},
+            ResolutionSuccess<BandcampResolvedData>{BandcampResolvedData{std::move(album)}}};
+}
+
+BandcampScopeResult failedTrackScope(BandcampOperationId operationId, qsizetype ordinal = 0)
+{
+    return {operationId,
+            ordinal,
+            {BandcampPageKind::Track, TrackSource, {}},
+            ResolutionFailure{ResolutionError{ResolutionErrorCode::RequiredFieldMissing, ResolutionStage::Admit,
+                                              QUrl{TrackSource}, 73, u"track.streamUrl"_s,
+                                              u"required field is missing"_s}}};
+}
+
 BandcampScopeResult failedScope(BandcampOperationId operationId, qsizetype ordinal = 0)
 {
     return {operationId,
@@ -388,6 +412,8 @@ private slots:
     void guardsCallbacksAndObjectLifetimes();
     void correlatesAndRedactsEffectiveTransportChanges();
     void importsIntoCapturedUiPlaylist();
+    void incompleteAlbumsCountOnlyAfterSuccessfulInsertion();
+    void importCompletionLogsOutcomeCounts();
     void reportsCreatedPlaylistForOpeningAfterImport();
     void importsPlaylistOnlyResidentMetadata();
     void reportsImportProgressAfterResolutionOrProbe_data();
@@ -1671,6 +1697,114 @@ void FooyinTrackTests::importsIntoCapturedUiPlaylist()
     QCOMPARE(playlists.createCalls, 0);
     QCOMPARE(playlists.insertedPlaylists, QList<Fooyin::UId>{selectedPlaylist});
     QVERIFY(playbackPlaylist != selectedPlaylist);
+}
+
+void FooyinTrackTests::incompleteAlbumsCountOnlyAfterSuccessfulInsertion()
+{
+    {
+        LibraryBoundary library;
+        PlaylistBoundary playlists;
+        const Fooyin::UId selected = playlists.addPlaylist(BandcampPlaylistAvailability::Writable);
+        BandcampImportController controller{
+            31, {{BandcampPageKind::Album, AlbumSource, {}}}, false, selected, library.api, playlists.api, {}};
+        bool finished = false;
+        BandcampImportSummary summary;
+        connectImportCompletion(controller, finished, summary);
+        controller.start();
+        controller.acceptScopeResult(incompleteAlbumScope(31));
+        controller.finishResolution({31, 1, 1, 0, 0});
+
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 2000);
+        QCOMPARE(summary.added, 1);
+        QCOMPARE(summary.incomplete, 1);
+        QCOMPARE(summary.failed, 0);
+    }
+
+    {
+        // A resolved single track is never incomplete, even when its parent declares more siblings.
+        LibraryBoundary library;
+        PlaylistBoundary playlists;
+        const Fooyin::UId selected = playlists.addPlaylist(BandcampPlaylistAvailability::Writable);
+        BandcampImportController controller{
+            32, {{BandcampPageKind::Track, TrackSource, {}}}, false, selected, library.api, playlists.api, {}};
+        bool finished = false;
+        BandcampImportSummary summary;
+        connectImportCompletion(controller, finished, summary);
+        controller.start();
+        controller.acceptScopeResult(successfulTrackScope(32, true));
+        controller.finishResolution({32, 1, 1, 0, 0});
+
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 2000);
+        QCOMPARE(summary.added, 1);
+        QCOMPARE(summary.incomplete, 0);
+    }
+
+    {
+        // Failed and cancelled scopes are reported as such, never as incomplete.
+        LibraryBoundary library;
+        PlaylistBoundary playlists;
+        const Fooyin::UId selected = playlists.addPlaylist(BandcampPlaylistAvailability::Writable);
+        BandcampImportController controller{
+            33,          {{BandcampPageKind::Album, AlbumSource, {}}, {BandcampPageKind::Track, TrackSource, {}}},
+            false,       selected,
+            library.api, playlists.api,
+            {}};
+        bool finished = false;
+        BandcampImportSummary summary;
+        connectImportCompletion(controller, finished, summary);
+        controller.start();
+        controller.acceptScopeResult(failedTrackScope(33, 0));
+        BandcampScopeResult cancelled{33, 1, {BandcampPageKind::Album, AlbumSource, {}}, ResolutionCancelled{}};
+        controller.acceptScopeResult(cancelled);
+        controller.finishResolution({33, 2, 0, 1, 1});
+
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 2000);
+        QCOMPARE(summary.added, 0);
+        QCOMPARE(summary.incomplete, 0);
+        QCOMPARE(summary.failed, 1);
+        QCOMPARE(summary.cancelled, 1);
+    }
+}
+
+void FooyinTrackTests::importCompletionLogsOutcomeCounts()
+{
+    LogCapture logs{u"fy.bandcamp.ui.info=true"_s};
+    LibraryBoundary library;
+    PlaylistBoundary playlists;
+    const Fooyin::UId selected = playlists.addPlaylist(BandcampPlaylistAvailability::Writable);
+    BandcampImportController controller{
+        34,          {{BandcampPageKind::Album, AlbumSource, {}}, {BandcampPageKind::Track, TrackSource, {}}},
+        false,       selected,
+        library.api, playlists.api,
+        {}};
+    bool finished = false;
+    BandcampImportSummary summary;
+    connectImportCompletion(controller, finished, summary);
+    controller.start();
+    controller.acceptScopeResult(failedTrackScope(34, 0));
+    controller.acceptScopeResult(incompleteAlbumScope(34, 1));
+    controller.finishResolution({34, 2, 1, 1, 0});
+
+    QTRY_VERIFY_WITH_TIMEOUT(finished, 2000);
+    QCOMPARE(summary.added, 1);
+    QCOMPARE(summary.incomplete, 1);
+    QCOMPARE(summary.failed, 1);
+
+    // The completion record is the only summary entry: per-item outcomes are already reported at their own
+    // deciding boundary, so no per-scope list repeats them here.
+    QStringList summaryEvents;
+    for(const CapturedLog& log : capturedLogs()) {
+        if(log.category != u"fy.bandcamp.ui"_s) {
+            continue;
+        }
+        QVERIFY(!log.message.contains(u"import_item"_s));
+        if(log.message.contains(u"import_completed"_s)) {
+            summaryEvents.append(log.message);
+            QCOMPARE(log.type, QtInfoMsg);
+        }
+    }
+    QCOMPARE(summaryEvents.size(), 1);
+    QCOMPARE(summaryEvents.front(), u"import_completed succeeded=1 incomplete=1 failed=1 cancelled=0"_s);
 }
 
 void FooyinTrackTests::reportsCreatedPlaylistForOpeningAfterImport()

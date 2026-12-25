@@ -11,6 +11,14 @@ namespace Fooyin::Bandcamp {
 class BandcampPageLoads;
 class BandcampWorkflowSlots;
 
+// Operation-local resolution policy. One operation owns one value and never shares or mutates it.
+struct BandcampResolutionPolicy
+{
+    BandcampAlbumAdmissionMode albumAdmission{BandcampAlbumAdmissionMode::Strict};
+    // Metadata refinement is orthogonal to admission: a scope is admitted by `albumAdmission` either way.
+    bool refineMetadata{true};
+};
+
 class BandcampReleaseResolver : public QObject
 {
     Q_OBJECT
@@ -18,8 +26,8 @@ class BandcampReleaseResolver : public QObject
 public:
     // The caller supplies album or track requests with non-empty, unique keys.
     BandcampReleaseResolver(BandcampPageLoads* pageLoads, QVector<BandcampReleaseRequest> requests,
-                            OperationOptions options, std::shared_ptr<BandcampWorkflowSlots> workflowSlots,
-                            QObject* parent = nullptr);
+                            OperationOptions options, BandcampResolutionPolicy policy,
+                            std::shared_ptr<BandcampWorkflowSlots> workflowSlots, QObject* parent = nullptr);
     ~BandcampReleaseResolver() override;
 
     void start();

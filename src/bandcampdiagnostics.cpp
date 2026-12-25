@@ -221,20 +221,16 @@ void logFailureRecord(const CorrelationContext& context, const ResolutionError& 
     if(!error.field.isEmpty()) {
         fields.append(DiagnosticField::text(QStringLiteral("field"), error.field));
     }
-    if(!error.value.isEmpty()) {
-        fields.append(DiagnosticField::text(QStringLiteral("value"), error.value));
-    }
     if(elapsedMs >= 0) {
         fields.append(DiagnosticField::number(QStringLiteral("elapsedMs"), elapsedMs));
     }
     if(!error.reason.isEmpty()) {
         fields.append(DiagnosticField::text(QStringLiteral("reason"), error.reason));
     }
-    const CorrelationContext effective = effectiveContext(context, error);
-    if((effective.albumId > 0 || effective.trackId > 0) && effective.resourceUrl.isValid()) {
-        fields.append(DiagnosticField::url(QStringLiteral("url"), effective.resourceUrl));
-    }
-    qCWarning(BANDCAMP_RESOLVE).noquote() << formatTraceEvent(effective, QStringLiteral("failed"), fields);
+    // The record correlates by entity ID alone: the canonical URL belongs to the scope closeout, and while no ID is
+    // known `formatTraceEvent` already leads the record with it.
+    qCWarning(BANDCAMP_RESOLVE).noquote()
+        << formatTraceEvent(effectiveContext(context, error), QStringLiteral("failed"), fields);
 }
 } // namespace
 

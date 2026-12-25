@@ -59,6 +59,20 @@ private slots:
         QCOMPARE(buttons->button(QDialogButtonBox::Cancel)->text(), u"Close"_s);
     }
 
+    void incompleteAlbumsAreReportedAsASubsetOfAdded()
+    {
+        BandcampProgressDialog dialog{BandcampDialogMode::Import};
+        auto* status = dialog.findChild<QLabel*>();
+        QVERIFY(status);
+
+        dialog.finish(BandcampImportSummary{.added = 11, .incomplete = 3, .failed = 2, .cancelled = 1});
+        QCOMPARE(status->text(), u"Import finished: 11 added (3 incomplete), 2 failed, 1 cancelled."_s);
+
+        // The clause disappears again once nothing was incomplete.
+        dialog.finish(BandcampImportSummary{.added = 4, .incomplete = 0, .failed = 0, .cancelled = 0});
+        QCOMPARE(status->text(), u"Import finished: 4 added, 0 failed, 0 cancelled."_s);
+    }
+
     void refreshModeReportsProgressAndSummary()
     {
         BandcampProgressDialog dialog{BandcampDialogMode::Refresh};

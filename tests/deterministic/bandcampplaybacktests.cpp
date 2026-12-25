@@ -1758,7 +1758,7 @@ void PlaybackTests::playbackDeadlineWithdrawsFromSharedRetry()
     auto work        = std::async(std::launch::async, [bridge, track]() { return bridge->prepare(track, {}); });
     QTRY_COMPARE_WITH_TIMEOUT(fixture.network->requested.size(), 1, 3000);
     const auto page  = parseBandcampPageUrl(AlbumUrl);
-    const auto other = std::get<BandcampOperationAccepted>(fixture.service->submit({page})).id;
+    const auto other = std::get<BandcampOperationAccepted>(fixture.service->submitImport({page})).id;
     std::optional<BandcampResolutionOutcome> otherOutcome;
     connect(fixture.service.get(), &BandcampResolutionService::scopeResolved, fixture.service.get(),
             [&](const BandcampScopeResult& result) {

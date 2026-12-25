@@ -151,8 +151,9 @@ const BandcampTrackProcessorPipeline& standardTrackProcessors()
 void postProcessAlbum(AlbumAdmission& admission, const std::atomic_bool* stop)
 {
     const QList<BandcampTrack> siblings    = admission.album.tracks;
-    const QList<TrackProcessorFacts> facts = prepareTrackProcessorFacts(siblings, true, stop);
-    AlbumProcessorContext albumContext{siblings, true, admission.correlation, admission.metadataProvenance, stop};
+    const bool complete                    = admission.completeSiblingSet;
+    const QList<TrackProcessorFacts> facts = prepareTrackProcessorFacts(siblings, complete, stop);
+    AlbumProcessorContext albumContext{siblings, complete, admission.correlation, admission.metadataProvenance, stop};
     standardAlbumProcessors().run(admission.album.metadata, albumContext);
 
     for(qsizetype i = 0; i < admission.album.tracks.size(); ++i) {
@@ -161,7 +162,7 @@ void postProcessAlbum(AlbumAdmission& admission, const std::atomic_bool* stop)
         }
         TrackProcessorContext trackContext{&admission.album.metadata,
                                            siblings,
-                                           true,
+                                           complete,
                                            i,
                                            {},
                                            admission.correlation.withTrack(admission.album.tracks.at(i).id),

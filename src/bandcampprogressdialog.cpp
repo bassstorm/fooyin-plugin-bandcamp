@@ -145,11 +145,17 @@ void BandcampProgressDialog::showIntegrationError(const QString& reason)
 
 void BandcampProgressDialog::finish(const BandcampImportSummary& summary)
 {
-    m_running    = false;
-    QString text = tr("Import finished: %1 added, %2 failed, %3 cancelled.")
-                       .arg(summary.added)
-                       .arg(summary.failed)
-                       .arg(summary.cancelled);
+    m_running = false;
+    // An incomplete album is still an added scope, so it is reported as a subset rather than a separate total.
+    QString text = summary.incomplete > 0 ? tr("Import finished: %1 added (%2 incomplete), %3 failed, %4 cancelled.")
+                                                .arg(summary.added)
+                                                .arg(summary.incomplete)
+                                                .arg(summary.failed)
+                                                .arg(summary.cancelled)
+                                          : tr("Import finished: %1 added, %2 failed, %3 cancelled.")
+                                                .arg(summary.added)
+                                                .arg(summary.failed)
+                                                .arg(summary.cancelled);
     if(!summary.stopReason.isEmpty()) {
         text += u'\n' + tr("Stopped: %1").arg(summary.stopReason);
     }
