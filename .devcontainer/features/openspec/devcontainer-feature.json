@@ -1,0 +1,14 @@
+{
+    "id": "openspec",
+    "version": "1.0.0",
+    "name": "OpenSpec",
+    "description": "Installs the OpenSpec CLI",
+    "documentationURL": "https://github.com/Fission-AI/OpenSpec/releases",
+    "options": {
+        "version": {
+            "type": "string",
+            "default": "2.4.2",
+            "description": "Pinned OpenSpec version"
+        }
+    }
+}
