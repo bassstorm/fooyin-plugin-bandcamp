@@ -1,14 +1,14 @@
 {
     "id": "fooyin",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "name": "Fooyin",
-    "description": "Installs the official Fooyin SDK release archive and keeps a shallow source checkout",
+    "description": "Installs the Fooyin SDK and source",
     "documentationURL": "https://github.com/bassstorm/fooyin-plugin-bandcamp/tree/main/.devcontainer",
     "options": {
         "version": {
             "type": "string",
-            "default": "latest",
-            "description": "Fooyin release version to install (e.g. vX.Y.Z). 'latest' resolves to the newest GitHub release."
+            "default": "0.16.0",
+            "description": "Pinned Fooyin version"
         }
     }
 }

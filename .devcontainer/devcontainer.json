@@ -6,10 +6,8 @@
     "updateRemoteUserUID": true,
 
     "features": {
-        "./features/fooyin": {
-            "version": "v0.16.0"
-        },
-        "./features/clang-format": {}
+        "./features/clang-format": {},
+        "./features/fooyin": {}
     },
 
     "mounts": [

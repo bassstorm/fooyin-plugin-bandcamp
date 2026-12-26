@@ -6,7 +6,7 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-VERSION="${VERSION:-latest}"
+VERSION="${VERSION:?Fooyin version required}"
 SRC_DIR="/usr/local/src/fooyin"
 
 apt-get update
@@ -16,18 +16,11 @@ apt-get install -y --no-install-recommends \
     libavcodec60 libavfilter9 libavformat60 libavutil58 libswresample4 \
     libicu74 libtag1v5 libarchive13t64 zlib1g libqcoro6core0t64 libqcoro6network0t64
 
-if [ "$VERSION" = "latest" ]; then
-    RELEASE_DATA="$(curl -fsSL https://api.github.com/repos/fooyin/fooyin/releases/latest)"
-    TAG="$(printf '%s' "$RELEASE_DATA" | jq -er .tag_name)"
-    VER="${TAG#v}"
-else
-    TAG="v${VERSION#v}"
-    VER="${VERSION#v}"
-    RELEASE_DATA="$(curl -fsSL "https://api.github.com/repos/fooyin/fooyin/releases/tags/${TAG}")"
-fi
+TAG="v${VERSION}"
+RELEASE_DATA="$(curl -fsSL "https://api.github.com/repos/fooyin/fooyin/releases/tags/${TAG}")"
 
 SDK_URL="$(printf '%s' "$RELEASE_DATA" | jq -er '.assets[] | select(.name | test("^fooyin-sdk-.*-linux-x64.*\\.tar\\.xz$")) | .browser_download_url')"
-SDK_ARCHIVE="/tmp/fooyin-sdk-${VER}.tar.xz"
+SDK_ARCHIVE="/tmp/fooyin-sdk.tar.xz"
 trap 'rm -f "$SDK_ARCHIVE"; rm -rf /var/lib/apt/lists/*' EXIT
 
 export GIT_TERMINAL_PROMPT=0
