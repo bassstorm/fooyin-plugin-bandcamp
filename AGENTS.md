@@ -1,6 +1,6 @@
-# AGENTS.md
+# Engineering Guidance
 
-Stream music from Bandcamp in Fooyin. This document defines the durable engineering principles, architectural boundaries, and domain invariants that govern the codebase. Concrete schemas, field mappings, and API signatures live in the code itself.
+Durable engineering principles, architectural boundaries, and workflow rules governing this codebase. Concrete schemas, field mappings, and API signatures live in the code itself.
 
 ## 1. Core Engineering Principles
 
@@ -18,7 +18,7 @@ Each stage of the pipeline has one clear owner and responsibility:
 | **Host Import Pipeline** (`bandcampimportpipeline.*`, `bandcampimportcontroller.*`) | Reactive import lifecycle (`StreamProbing`, `LibraryCommit`, `PlaylistInsert`), preserving playlist order with decoupled probe concurrency. | Bandcamp source parsing, resolution, or metadata normalization. |
 | **Fooyin Integration** (`bandcampfooyintrack.*`, `bandcamplibrarygateway.*`, `bandcampstreamprobe.*`, `bandcamprefreshcontroller.*`, `bandcampprefetchcontroller.*`, `bandcampplaybackpreparation.*`, `bandcampplayback.*`, `bandcampprogressdialog.*`, `bandcampplugin.*`) | Projecting domain tracks to Fooyin tracks, stream-property probing, one-way snapshot metadata/transport writes, stream refresh, background upcoming-release read-ahead through passive transport handoff, playback bridging, and UI integration. | Metadata normalization or Bandcamp source interpretation. |
 
-Do not split a single state machine across layers or mix UI batch workflows with single-track audio-thread preparation.
+Do not split a single state machine across layers or mix UI batch workflows with single-track audio-thread preparation. Each post-processor owns and mutates a single metadata field, so its name uniquely identifies the field it changes.
 
 ```mermaid
 flowchart LR
@@ -37,7 +37,7 @@ flowchart LR
     end
 ```
 
-The host import pipeline decouples stream-probing concurrency from strictly ordered playlist commits. Cancellation immediately discards uncommitted work and aborts in-flight probe and gateway operations.
+The host import pipeline decouples stream-probing concurrency from strictly ordered playlist commits.
 
 ### KISS & YAGNI
 
@@ -65,68 +65,26 @@ The host import pipeline decouples stream-probing concurrency from strictly orde
 
 ### Internal Reliability & Host Safety
 
-- **Never crash or block Fooyin.** Fooyin process stability takes precedence over completing an operation. No blocking network wait may run on the UI thread.
-- **Bound external resources.** Enforce explicit limits on response bytes, parser nesting/sizes, redirects, in-flight requests, per-attempt deadlines, and a bounded retry budget. Resource-limit violations return structured failures, never silent truncation.
-- **Deterministic async lifetimes.** Every async operation must reach **exactly one** terminal state (`Success`, `Failure`, or `Cancelled`). Guard `QObject::connect` lambdas with the true receiver lifetime, synchronize cross-thread state shared with the audio thread, and cancel/clean up child operations and dialogs deterministically on `shutdown()` and destruction.
-- **Background-worker teardown.** Work that survives plugin-object teardown must retain valid state and executable code until completion, without blocking the UI thread.
+- **Never crash or block Fooyin.** Fooyin process stability takes precedence over completing an operation.
+- **Bound external resources.** Enforce explicit limits on response bytes, parser nesting/sizes, redirects, in-flight requests, per-attempt deadlines, and a bounded retry budget.
+- **Deterministic async lifetimes.** Guard `QObject::connect` lambdas with the true receiver lifetime, synchronize cross-thread state shared with the audio thread, and cancel/clean up child operations and dialogs deterministically on `shutdown()` and destruction.
+- **Background-worker teardown.** Work that outlives the plugin object retains valid state and executable code until completion.
 - **Explicit outcomes over exceptions.** Use typed result/outcome values (`ResolutionOutcome`) for expected failures. Contain exceptions only at external library or top-level host decoder entry points.
 
 ### Documentation Boundaries
 
 - **`README.md` is strictly user-facing:** Written in plain language for end users. Covers what the plugin does, how to install a release bundle, and how to build it locally from source. Excludes internal design choices, implementation mechanics, CI/release workflows, and contributor policy.
-- **`AGENTS.md` holds only durable engineering invariants:** Captures architectural boundaries, domain rules, and verification requirements that cannot be inferred from the code or build configurations. Concrete schemas, preset definitions, and file inventories live in the codebase itself.
+- **`AGENTS.md` holds only durable engineering invariants:** Captures architectural boundaries and verification requirements that cannot be inferred from the code or build configurations. Concrete schemas, preset definitions, and file inventories live in the codebase itself.
 
 ---
 
-## 2. Domain & Resolution Invariants
+## 2. Spec-First Development
 
-### Source vs. Domain Separation
-
-- Bandcamp's web representation (`data-tralbum` JSON and discography HTML) is inconsistent in the wild. Only the parser reads it, producing typed candidates and provenance (`Explicit`, `Fallback`, `Inherited`, `Derived`).
-- Domain models (`BandcampAlbum`, `BandcampTrack` in [bandcampmodel.h](src/bandcampmodel.h)) admit only entities satisfying all required fields (positive stable ID, canonical release `sourceUrl`, nonblank title, and valid HTTPS `streamUrl` for tracks) and exclude parser/operational context.
-
-### Upward-Only Fetch Direction
-
-- Resolution fetches **upward** for authority and context, never downward into member track pages:
-  - **Album input:** Fetch the album page and resolve its listed children. Never fetch individual member track pages.
-  - **Track input with a parent:** Fetch the track page, then fetch its parent album page and reconcile the selected track by stable ID.
-  - **Standalone track input:** Fetch the track page only (requires explicit no-parent evidence; an invalid parent link on a track with a declared `album_id` is a failure, not a standalone track).
-  - **Discography input:** Unfold listing continuation pages into release references, then resolve each referenced release without fetching album-member track pages.
-
-### Authority, Reconciliation & Normalization
-
-- **Parent album authority:** The resolved parent album is authoritative for album metadata (`title`, `artist`, `releaseDate`, `sourceUrl`), declared membership, `trackTotal`, and album-backed track streams. An unavailable album child stream cannot be bypassed with an older track-page stream.
-- **Track facts vs. album facts:** Explicit album-child values (`title`, `artist`, `trackNumber`, `duration`) precede conflicting track-page equivalents, while missing child fields may fall back to explicit track-page values. Track-owned `releaseDate` preserves explicit track values and inherits the album date only when missing.
-- **Provenance precedence:** Derived, fallback, or inherited values never overwrite explicit facts.
-- **Narrow normalization:** Post-processors refine optional metadata (artist inference, dirty-title prefix stripping, track-number repair) only when preconditions hold across the stable sibling set, preserving required fields and legitimate artist/title differences.
-- **One-field-one-postprocessor:** Each post-processor owns and mutates a single metadata field, so its name uniquely identifies the field it changes.
-
-### Scope & Atomicity
-
-- **Whole album:** Atomic by default. Requires valid album metadata and every declared child to be admitted with a valid stream. One unresolved child fails the album; never publish a partial track subset as an album result unless the user explicitly opted into incomplete album import for that submission. A partial album import keeps the declared member total, discards only children that fail required validation, and disables sibling-wide refinement.
-- **Single album track:** Requires valid parent album metadata and the selected child matched by stable track ID. Unrelated broken siblings do not fail a single-track selection, and `trackTotal` still reflects the full declared album count.
-- **Collection / multi-URL:** Each requested item resolves to its own outcome; one failed item does not abort unrelated items.
-
-### Track Identity, Persistence & Stream Refresh
-
-- **Canonical identity:** Every Fooyin Bandcamp track uses `bandcamp://track/<trackId>` as its immutable `filepath` whether imported from an album, track page, or discography.
-- **Separated transport state:** Mutable playback locators (`_STREAM_PROVIDER`, `_BANDCAMP_SOURCE_URL`, `_BANDCAMP_STREAM_URL`, `_BANDCAMP_EXPIRES_AT`) live in Fooyin `ExtraProperties`. `sourceUrl` is always the highest containing release (album URL for album members, track URL for standalone tracks).
-- **Observed stream properties:** Codec, encoding, sample rate, channel count, bit depth, and bitrate are Fooyin integration data discovered from actual decoder/read results. Never infer them from Bandcamp source fields; merge only observed values.
-- **One-way snapshot persistence:** Re-importing or refreshing existing tracks snapshots resident records at commit start (preferring library residents, then the first matching playlist occurrence), preserves user-edited metadata and extra tags, and merges only the submitted stream properties and/or transport properties.
-- **Refresh by release `sourceUrl`:** Manual refresh and playback preparation refresh streams that are expired, untrusted, or within the configured remaining-lifetime window by resolving deduplicated canonical `sourceUrl` releases and matching tracks by stable ID.
+This project uses OpenSpec with the custom `progressive-spec` preset. Prefer that workflow for behavior changes: record the requirement delta in an OpenSpec change before writing the code.
 
 ---
 
-## 3. Diagnostics, Testing & Verification
-
-### Logging & Redaction
-
-- **Diagnostic sufficiency & signal over noise:** Logs (`fy.bandcamp.<area>` and `fy.trace.bandcamp.<area>` in [bandcamplogging.h](src/bandcamplogging.h)) reconstruct why an operation reached its outcome and why admitted metadata has its values (anomalies, conflicts, effective mutations, resilience actions, terminal failures). Direct primary-source mappings, implicit album-to-track inheritance, and no-ops are silent.
-- **Severity by signal role:** `Warning` for degraded execution (retries, clamps) and terminal failures; `Info` for coarse lifecycle milestones and batch summaries; `Debug` for per-item entity outcomes and metadata deltas; `Trace` for raw source snapshots, wire-level fetch metrics, and per-item enumerations. Keep disabled `Trace` instrumentation near-zero cost.
-- **Network I/O lifecycle parity:** Network-facing operations emit paired `<op>_started` and `<op>_completed` events at `Trace` with `elapsedMs` upon completion to expose in-flight stalls. Corresponding scope or batch aggregations emit exactly one `<scope>_<phase>_completed` milestone per scope at `Info`/`Debug` with total elapsed duration.
-- **Entity correlation without repetition:** Correlate records by stable domain entity ID (`album`, `track`), falling back to the full canonical URL only before an entity ID is established. Never invent synthetic job/request counters. The exception is a scope-closing milestone, which keeps the URL beside the ID because the URL is what the user submitted.
-- **Single-record failures and retries:** Log each retry and terminal failure once at `Warning` at its deciding boundary; upstream propagation and user cancellation are silent.
-- **Lightweight URL cleanup:** Log full canonical URLs (preserving custom domains) with query, fragment, and userinfo stripped at `QUrl` formatting boundaries. Never regex-scan free text or raw JSON; signed stream locators may appear only inside raw `Trace` source snapshots.
+## 3. Testing & Verification
 
 ### Testing & Build Verification
 

@@ -1,0 +1,8 @@
+presets:
+  - repo: git@github.com:bassstorm/openspec-presets.git
+    sha: 4aa90c5720a6f7aea2646b78501f2a5c563f6478b008ba2e78558df3ea278036
+    use: [progressive-spec]
+
+schema: spec-driven
+githubCopilot:
+  cloudAgent: false
