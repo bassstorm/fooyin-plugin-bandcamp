@@ -109,8 +109,8 @@ The system SHALL limit metadata refinement to narrow, supported normalizations, 
 - **WHEN** a dirty title matches the supported cleanup rule
 - **THEN** the system SHALL remove only the redundant prefix and preserve a nonblank title
 
-### Requirement: Whole album resolution is atomic
-The system SHALL admit a whole album only when its metadata and every declared child are valid and streamable; one unresolved child SHALL fail the album without publishing a partial track subset.
+### Requirement: Whole album resolution is atomic by default
+The album scope SHALL be all-or-nothing by default: one unresolved declared child fails the whole album. The user MAY explicitly opt into incomplete album import for a submission; opting in SHALL permit admitting the album without every declared child, but SHALL NOT weaken album metadata validation or the validity requirements applied to each admitted child.
 
 #### Scenario: One broken child
 - **WHEN** any declared album child cannot be admitted with a valid stream
@@ -119,6 +119,14 @@ The system SHALL admit a whole album only when its metadata and every declared c
 #### Scenario: Complete album
 - **WHEN** all declared children and the album metadata are valid
 - **THEN** the system SHALL resolve the complete album
+
+#### Scenario: Opt-in with a broken child
+- **WHEN** the user opts into incomplete album import and a declared child cannot be admitted with a valid stream
+- **THEN** the system SHALL publish the album with only its valid children
+
+#### Scenario: Declared total after incomplete admission
+- **WHEN** children were discarded under incomplete album import
+- **THEN** the album SHALL keep the declared member total
 
 ### Requirement: Selected-track resolution ignores unrelated sibling failures
 The system SHALL resolve a selected album track when the parent metadata and selected child are valid even if unrelated siblings are broken, while retaining the full declared album track count.
